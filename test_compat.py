@@ -1272,6 +1272,147 @@ def test_v2330_speaker_stability():
     assert hid.enable_speaker.call_count == 2, hid.enable_speaker.call_count
 
 
+def test_v2331_ps_screenshot():
+    from contextlib import ExitStack
+    from tempfile import TemporaryDirectory
+    from unittest.mock import Mock, patch
+    import ps_screenshot as PS
+    import ps5_haptics_app as app
+    from speaker_safety import SpeakerSafety
+
+    # 1) mask_ps_button clears only byte 10 bit 0 (0x01), preserving touchpad (0x02), mute (0x04) and neutral zero-copy.
+    neutral = report()
+    assert PS.mask_ps_button(neutral) is neutral
+    ps_touch = bytearray(neutral)
+    ps_touch[10] = 0x07
+    masked = PS.mask_ps_button(bytes(ps_touch))
+    assert masked[10] == 0x06 and masked[:10] == bytes(ps_touch[:10])
+
+    # 2) Edge detection, startup-hold ignore, cooldown debounce, reset, and shutter callback.
+    calls = []
+    clicks = []
+    done = threading.Event()
+    def fake_runner(mode, game):
+        calls.append((mode, game))
+        done.set()
+        return f'ok {mode}'
+
+    clock = [100.0]
+    with patch.object(PS.time, 'monotonic', side_effect=lambda: clock[0]):
+        det = PS.PSScreenshot(log=lambda _m: None, on_trigger=lambda: clicks.append(1), cooldown=0.6, runner=fake_runner)
+        # Startup with PS already held must not trigger.
+        assert det.observe(bytes(ps_touch), '系统截图', 'game.exe') is False
+        assert det.observe(neutral, '系统截图', 'game.exe') is False
+        # Rising edge fires once.
+        done.clear()
+        assert det.observe(bytes(ps_touch), '系统截图', 'game.exe') is True
+        assert done.wait(2.0) and len(calls) == 1 and len(clicks) == 1
+        # Held continuously must not repeat.
+        assert det.observe(bytes(ps_touch), '系统截图', 'game.exe') is False
+        # Release and re-press within 0.6 s cooldown -> debounced.
+        det.observe(neutral, '系统截图', 'game.exe')
+        clock[0] = 100.3
+        assert det.observe(bytes(ps_touch), '系统截图', 'game.exe') is False
+        # Release and re-press after cooldown -> triggers again.
+        det.observe(neutral, 'Game Bar', 'game.exe')
+        clock[0] = 101.0
+        done.clear()
+        assert det.observe(bytes(ps_touch), 'Game Bar', 'game.exe') is True
+        assert done.wait(2.0) and calls[-1] == ('Game Bar', 'game.exe') and len(clicks) == 2
+        # After reset(), an already-held PS press is ignored until released and re-pressed.
+        det.reset()
+        clock[0] = 105.0
+        assert det.observe(bytes(ps_touch), '直接保存', 'game.exe') is False
+
+    # 3) screenshots_dir resolves valid Path objects for default and Game Bar modes.
+    assert 'Captures' in str(PS.screenshots_dir('Game Bar'))
+    assert str(PS.screenshots_dir('系统截图'))
+
+    # 4) Runner in 原生透传 intercepts PS button and triggers screenshot only when ps_screenshot=True.
+    for enabled in (True, False):
+        cfg = dict(app.DEFAULTS, mode='原生透传', capture='系统', speaker_mode='关闭', source_hint='loop',
+                   pbz_fx=False, ww_fx=False, ww_vision=False, record_native=False,
+                   ps_screenshot=enabled, ps_screenshot_mode='Steam (F12)')
+        runner = app.Runner(cfg, lambda _m: None)
+        clock_r = [100.0]
+        hid, engine, vpad, iso = Mock(), Mock(), Mock(), Mock()
+        hid.firmware_info.return_value = None
+        hid.read_error = None
+        hid.l2 = hid.r2 = 0
+        hid.last = (None, None)
+        hid.reopen_count = 0
+        hid.poll_input.return_value = (0.0, 0.0)
+        hid.buttons.last_action = -100.0
+        hid.buttons.drain.return_value = ()
+        engine.process.side_effect = lambda l, r, _: (l, r, (0.0, 0.0))
+        vpad.feedback.return_value = ((0, 0), False, None)
+        vpad.wave.pull.return_value = (np.zeros(app.HOP, np.float32), np.zeros(app.HOP, np.float32))
+        vpad.triggers.return_value = (None, None, 0)
+        vpad.spk_peak = 0
+        vpad.frames = {'in': 0, 1: 0, 3: 0}
+        vpad.trigger_press_times = (None, None)
+        forwarded = []
+        vpad.forward.side_effect = lambda r: forwarded.append(r)
+
+        def start_reader(cb, _log=None):
+            cb(report())
+            cb(bytes(ps_touch))
+
+        hid.start_reader.side_effect = start_reader
+
+        class FakeOut:
+            dev = {'name': 'test pad'}
+            failure = None
+            xruns = 0
+            overruns = 0
+            _use_ring = True
+            speaker_safety = SpeakerSafety()
+            def buffered_s(self): return 0.030
+            def feed(self, *a, **kw): pass
+            def close(self): pass
+
+        def get(timeout):
+            clock_r[0] += 0.02
+            runner.stop_ev.set()
+            return np.zeros(2 * app.HOP, np.float32)
+
+        shot_mock = Mock(return_value='ok')
+        shot_done = threading.Event()
+        def wait_shot(*a):
+            res = shot_mock(*a)
+            shot_done.set()
+            return res
+
+        src = {'name': 'loop', 'defaultSampleRate': app.RATE, 'maxInputChannels': 2}
+        with TemporaryDirectory() as tmp, ExitStack() as ctx:
+            for name, value in [('rescan', Mock()), ('foreground_window', lambda: 1), ('foreground_exe', lambda *_: ''),
+                                ('HapticOut', Mock(return_value=FakeOut())), ('DualSenseHID', Mock(return_value=hid)),
+                                ('VirtualDualSense', Mock(return_value=vpad)), ('Isolation', Mock(return_value=iso)),
+                                ('pa_end', Mock()), ('HapticEngine', Mock(return_value=engine)), ('ROOT', pathlib.Path(tmp))]:
+                ctx.enter_context(patch.object(app, name, value))
+            ctx.enter_context(patch.object(PS, 'take_screenshot', side_effect=wait_shot))
+            ctx.enter_context(patch.object(runner, '_open_loopback', return_value=(Mock(), src, Mock())))
+            ctx.enter_context(patch.object(runner.q, 'get', side_effect=get))
+            ctx.enter_context(patch.object(app.time, 'monotonic', side_effect=lambda: clock_r[0]))
+            runner.run()
+            assert not (pathlib.Path(tmp) / 'last-error.txt').exists()
+        assert len(forwarded) == 2
+        if enabled:
+            assert shot_done.wait(2.0) and shot_mock.call_count == 1
+            assert forwarded[1][10] == 0x06, hex(forwarded[1][10])
+        else:
+            time.sleep(0.05)
+            assert shot_mock.call_count == 0
+            assert forwarded[1][10] == 0x07, hex(forwarded[1][10])
+
+    # 5) UI builds cleanly across both ps_screenshot=False and ps_screenshot=True without Tcl errors.
+    import ui_scifi
+    for on in (False, True):
+        root = ui_scifi.run_ui(dict(app.DEFAULTS, ps_screenshot=on), ui_scifi.DemoRunner, lambda _c: None, lambda: '', None)
+        root.update_idletasks()
+        root.destroy()
+
+
 if __name__ == '__main__':
     test_scene_suppression()
     test_proc_loopback_multi_pid_and_stickiness()
@@ -1279,6 +1420,7 @@ if __name__ == '__main__':
     test_v2328_fixes()
     test_v2329_trigger_fixes()
     test_v2330_speaker_stability()
+    test_v2331_ps_screenshot()
     test_button_map()
     test_game_music_gate()
     test_silent_source_releases_audio_triggers()

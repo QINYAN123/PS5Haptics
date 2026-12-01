@@ -23,6 +23,7 @@ from haptic_dsp import FastSOS, HapticEngine, HOP, GRIP_PROFILES, TRIGGER_PROFIL
 from button_haptics import ButtonClicks
 from game_caps import GameCaps, NOT_GAMES
 from pad_input import InputFilter, ButtonMap
+from ps_screenshot import PSScreenshot, mask_ps_button, DEFAULT_MODE as SHOT_DEFAULT_MODE
 from voice_gate import suppression_enabled
 from takeover import VirtualDS4, VirtualX360, Isolation, IsolationUnavailable, RumbleCoil, fuse, FUSION_ALIAS
 from xds import VirtualDualSense
@@ -37,7 +38,7 @@ DEFAULTS = {'grip_profile': '均衡', 'trigger_profile': '均衡冲击', 'grip_g
             'skip_center': True, 'foreground_exe': '', 'source_hint': '',
             'mode': '原生透传', 'fusion': '叠加', 'trigger_mode': '自动', 'rumble_gain': 1.0, 'speaker_mode': '特殊事件', 'speaker_eq': '原味', 'speaker_volume': 0.8, 'haptic_style': '游戏', 'pbz_fx': True, 'ww_fx': True, 'ww_enabled': True,
             'cinema_rumble': 1.0, 'cinema_kick': 1.0, 'cinema_trigger': 1.0, 'music_kick': 1.0, 'music_tick': 1.0, 'music_trigger': 1.0, 'record_native': True, 'event_fx': True,
-            'trigger_press_gate': True,
+            'trigger_press_gate': True, 'ps_screenshot': False, 'ps_screenshot_mode': SHOT_DEFAULT_MODE,
             **trigger_presets.scene_defaults(), 'user_games': [],
             'ww_vision': True, 'ww_skill_icons': False, 'ww_skill_shadow': False, 'ww_click_gate': True, 'ww_bike_swap': True, 'ww_bike_audio': True, 'game_profiles': True, 'capture': '自动', 'speaker_scene': True, 'pbz_log_dir': ''}
 
@@ -495,6 +496,9 @@ class Runner:
         takeover = mode == '接管' or native or xbox  # any mode that hides the real pad
         button_map = ButtonMap(self.start_cfg.get('button_map') if takeover else None)
         logical_report = bytes([1, 128, 128, 128, 128, 0, 0, 0, 8, 0])
+        fg = ''
+        shot_click = threading.Event()
+        ps_shot = PSScreenshot(self.log, on_trigger=shot_click.set)
         try:
             p, src, stream, out = self._open_audio()
             ch = src['maxInputChannels']; rate = int(src['defaultSampleRate'])
@@ -505,10 +509,14 @@ class Runner:
             if fw:
                 self.log(f"手柄固件：fw {fw['fw']:08x} / hw {fw['hw']:08x} / update {fw['update']:04x} / {fw['date']} {fw['time']}")
 
-            def observe_ww_input(report):
+            def observe_input(report):
                 current = vision
                 if current is not None:
                     current.notify_input(report)
+                if self.cfg.get('ps_screenshot'):
+                    ps_shot.observe(report, mode=self.cfg.get('ps_screenshot_mode', SHOT_DEFAULT_MODE), game=fg)
+                else:
+                    ps_shot.reset()
 
             default_id = None; saved_default_id = None; saved_default_name = ''
             if native or not self.cfg.get('source_hint'):
@@ -540,6 +548,11 @@ class Runner:
                 self.pad_filter = InputFilter(self.cfg.get('stick_dz_l', 0.0), self.cfg.get('stick_dz_r', 0.0), self.cfg.get('gyro_bias') or (0, 0, 0))
                 def forward_input(report):
                     nonlocal logical_report
+                    if self.cfg.get('ps_screenshot'):
+                        ps_shot.observe(report, mode=self.cfg.get('ps_screenshot_mode', SHOT_DEFAULT_MODE), game=fg)
+                        report = mask_ps_button(report)
+                    else:
+                        ps_shot.reset()
                     logical_report = button_map.apply(self.pad_filter.apply(report))
                     current = vision
                     if current is not None:
@@ -934,7 +947,7 @@ class Runner:
                             if native:
                                 vpad.bike_context = bike_context
                             vision.start()
-                press = hid.poll_input(observe_ww_input if vision is not None else None)
+                press = hid.poll_input(observe_input if (vision is not None or self.cfg.get('ps_screenshot')) else None)
                 self.stats['battery'] = hid.battery
                 new_bike_mode = bike_context() if vision is not None else 'other'
                 if new_bike_mode != bike_mode:
@@ -1102,6 +1115,9 @@ class Runner:
                     for group, side, kind, pressed in hid.buttons.drain():    # always drained: enabling never replays old presses
                         if active and self.cfg.get(CONTROL_HAPTICS[group]):
                             clicks.add(side, kind, pressed)
+                    if shot_click.is_set():
+                        shot_click.clear()
+                        clicks.add('both', 'small', True)
                     if clicks.voices:
                         fl, fr = clicks.render(HOP, self.cfg.get('button_gain', 1.0))
                         wl = np.clip(wl + fl, -1, 1).astype(np.float32); wr = np.clip(wr + fr, -1, 1).astype(np.float32)

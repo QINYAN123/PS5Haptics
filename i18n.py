@@ -719,6 +719,36 @@ TEMPLATES = [
      '仮想コントローラーのスピーカーチャンネルに接続：ゲーム独自のスピーカー音を本物のコントローラーに転送します（{}）', '가상 컨트롤러의 스피커 채널 연결: 게임 자체 컨트롤러 스피커 소리를 실제 컨트롤러로 전달합니다 ({})'),
 ]
 
+T += [
+    ('PS 键一键截图', 'PS button screenshot', 'PS ボタンでスクリーンショット', 'PS 버튼 스크린샷'),
+    ('按下手柄中间的 PS 键即可截图；原生透传 / 接管 / 虚拟 Xbox 下会拦截 PS 键，不再弹出 Game Bar 或 Steam 大屏幕',
+     'Press the centre PS button to take a screenshot. Intercepts PS on virtual pads so Game Bar / Steam overlay does not pop up.',
+     '中央の PS ボタンを押すとスクリーンショットを撮ります。仮想コントローラー時は PS 入力を遮断し Game Bar や Steam が開きません。',
+     '가운데 PS 버튼을 누르면 스크린샷을 찍습니다. 가상 컨트롤러 모드에서는 Game Bar나 Steam 오버레이가 뜨지 않게 PS 입력을 가로챕니다.'),
+    ('截图方式', 'Capture via', '撮影方法', '캡처 방식'),
+    ('系统截图', 'Windows', 'Windows', 'Windows'),
+    ('Steam (F12)', 'Steam (F12)', 'Steam (F12)', 'Steam (F12)'),
+    ('直接保存', 'Direct PNG', '直接保存', '직접 저장'),
+    ('打开截图文件夹', 'Open folder', 'フォルダーを開く', '폴더 열기'),
+    ('PS 键截图', 'PS button screenshot', 'PS ボタンスクショ', 'PS 버튼 스크린샷'),
+    ('推荐：调用 Windows 系统截图（Win + PrintScreen），自动保存到「图片\\屏幕截图」，支持 HDR。',
+     'Recommended: triggers Windows screenshot (Win + PrintScreen) to Pictures\\Screenshots with HDR tone-mapping.',
+     '推奨：Windows 標準のスクリーンショット（Win + PrintScreen）で ピクチャ\\スクリーンショット に保存します（HDR 対応）。',
+     '권장: Windows 기본 스크린샷(Win + PrintScreen)으로 사진\\스크린샷에 저장하며 HDR을 지원합니다.'),
+    ('调用 Xbox Game Bar 截图（Win + Alt + PrintScreen），保存到「视频\\捕获」，兼容全屏 HDR 游戏。',
+     'Triggers Xbox Game Bar capture (Win + Alt + PrintScreen) to Videos\\Captures.',
+     'Xbox Game Bar（Win + Alt + PrintScreen）で ビデオ\\キャプチャ に保存します。',
+     'Xbox Game Bar(Win + Alt + PrintScreen)로 동영상\\캡처에 저장합니다.'),
+    ('发送 F12 触发 Steam 游戏内截图，需要在 Steam 运行的游戏中才有效。',
+     'Sends F12 for Steam overlay screenshots (works when the game is launched via Steam).',
+     'F12 キーを送り Steam オーバーレイのスクリーンショットを撮ります（Steam 経由のゲーム向け）。',
+     'F12 키를 전송해 Steam 인게임 스크린샷을 찍습니다(Steam 실행 게임 전용).'),
+    ('直接抓取前台画面保存 PNG 到「图片\\屏幕截图」，不依赖快捷键；全屏管理员游戏若被遮挡建议选「系统截图」。',
+     'Captures the active monitor directly as PNG into Pictures\\Screenshots without hotkeys.',
+     'ホットキーを使わず前面画面を PNG で ピクチャ\\スクリーンショット に直接保存します。',
+     '단축키 없이 현재 화면을 PNG로 사진\\스크린샷에 직접 저장합니다.'),
+]
+
 # last resort for text built from pieces: replace known phrases (longest first)
 GLOSSARY = [
     ('扬声器', 'Speaker', 'スピーカー', '스피커'), ('耳机式麦克风', 'Headset Microphone', 'ヘッドセット マイク', '헤드셋 마이크'),

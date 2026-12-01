@@ -21,6 +21,7 @@ import tkinter.font as tkfont
 
 from takeover import FUSION_ALIAS
 from haptic_dsp import GRIP_PROFILES, TRIGGER_PROFILES, SPEAKER_MODES, SPEAKER_EQS, SPEAKER_MODE_ALIAS, HAPTIC_STYLES
+from ps_screenshot import MODES as SHOT_MODES, DEFAULT_MODE as SHOT_DEFAULT_MODE, open_screenshots_dir
 
 VERSION = about.VERSION
 BG = '#03060c'; PANEL = '#07101c'; PANEL2 = '#0b1726'; LINE = '#13283f'; LINE2 = '#1d4263'
@@ -702,6 +703,8 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         'ww_fx': tk.BooleanVar(value=cfg.get('ww_fx', cfg.get('event_fx', True))),
         'stick_dz_l': tk.DoubleVar(value=cfg.get('stick_dz_l', 0.0) * 100), 'stick_dz_r': tk.DoubleVar(value=cfg.get('stick_dz_r', 0.0) * 100),
         'swap_grips': tk.BooleanVar(value=cfg.get('swap_grips', False)), 'volume_comp': tk.BooleanVar(value=cfg.get('volume_comp', False)),
+        'ps_screenshot': tk.BooleanVar(value=cfg.get('ps_screenshot', False)),
+        'ps_screenshot_mode': tk.StringVar(value=cfg.get('ps_screenshot_mode', SHOT_DEFAULT_MODE) if cfg.get('ps_screenshot_mode') in SHOT_MODES else SHOT_DEFAULT_MODE),
         'grip_gain': tk.DoubleVar(value=cfg['grip_gain'] * 100), 'trigger_gain': tk.DoubleVar(value=cfg['trigger_gain'] * 100),
         'skip_center': tk.BooleanVar(value=cfg['skip_center']), 'foreground_exe': tk.StringVar(value=cfg['foreground_exe']),
         'mode': tk.StringVar(value=cfg['mode']), 'fusion': tk.StringVar(value=FUSION_ALIAS.get(cfg['fusion'], cfg['fusion'])),
@@ -1475,6 +1478,36 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
 
     show_mapping()
 
+    def ps_screenshot_controls(parent):
+        Toggle(parent, 'PS 键一键截图', V['ps_screenshot'],
+               '按下手柄中间的 PS 键即可截图；原生透传 / 接管 / 虚拟 Xbox 下会拦截 PS 键，不再弹出 Game Bar 或 Steam 大屏幕',
+               wrap=820, color=CYAN).pack(fill='x', pady=px(3))
+        box = tk.Frame(parent, bg=PANEL)
+        row = tk.Frame(box, bg=PANEL); row.pack(fill='x', pady=(px(4), px(2)))
+        tk.Label(row, text='截图方式', bg=PANEL, fg=TEXT, font=(ZH, 10)).pack(side='left', padx=(0, px(10)))
+        Segmented(row, V['ps_screenshot_mode'], SHOT_MODES, cell=118, color=CYAN, rec=SHOT_DEFAULT_MODE).pack(side='left')
+        NeonButton(row, '打开截图文件夹', lambda: open_screenshots_dir(V['ps_screenshot_mode'].get()), w=132, h=30, size=9, color=CYAN).pack(side='left', padx=(px(10), 0))
+        HINT = {
+            '系统截图': '推荐：调用 Windows 系统截图（Win + PrintScreen），自动保存到「图片\\屏幕截图」，支持 HDR。',
+            'Game Bar': '调用 Xbox Game Bar 截图（Win + Alt + PrintScreen），保存到「视频\\捕获」，兼容全屏 HDR 游戏。',
+            'Steam (F12)': '发送 F12 触发 Steam 游戏内截图，需要在 Steam 运行的游戏中才有效。',
+            '直接保存': '直接抓取前台画面保存 PNG 到「图片\\屏幕截图」，不依赖快捷键；全屏管理员游戏若被遮挡建议选「系统截图」。',
+        }
+        hint_lb = tk.Label(box, text=HINT[V['ps_screenshot_mode'].get()], bg=PANEL, fg=DIM, font=(ZH, 9),
+                           anchor='w', justify='left', wraplength=px(860))
+        hint_lb.pack(fill='x', pady=(px(2), px(4)))
+
+        def refresh(*_a):
+            hint_lb.configure(text=HINT.get(V['ps_screenshot_mode'].get(), HINT[SHOT_DEFAULT_MODE]))
+            if V['ps_screenshot'].get():
+                box.pack(fill='x', padx=(px(12), 0), pady=(0, px(4)))
+            else:
+                box.pack_forget()
+
+        V['ps_screenshot'].trace_add('write', refresh)
+        V['ps_screenshot_mode'].trace_add('write', refresh)
+        refresh()
+
     def pad_panel(f):
         pnl = Panel(f, '手柄输入', 'INPUT', accent=CYAN); pnl.pack(fill='x', pady=(0, px(10)))
         Slider(pnl.body, '左摇杆死区', V['stick_dz_l'], 0, 30).pack(fill='x', pady=px(2))
@@ -1484,6 +1517,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         NeonButton(pnl.body, '校准陀螺仪', calibrate_gyro, w=150, h=36, size=10).pack(anchor='w', pady=(0, px(8)))
         Toggle(pnl.body, '左右握把对调', V['swap_grips'], '觉得左右触感反了时打开', wrap=820).pack(fill='x', pady=px(3))
         Toggle(pnl.body, '触感不随系统音量变化', V['volume_comp'], '调低系统音量时补偿系统混音的触感（实验性，按进程截音不受音量影响）', wrap=820).pack(fill='x', pady=px(3))
+        ps_screenshot_controls(pnl.body)
 
     STEAM_XBOX = ('⚠ 虚拟 Xbox 一定要关掉这个游戏的 Steam 输入：Steam 库里右键游戏 → 属性 → 控制器 → 选「禁用 Steam 输入」。'
                   '不关的话，游戏可能同时收到两个手柄、按键乱跳，或者认不到手柄。')
@@ -1708,6 +1742,9 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
             mapping_panel(f)
             if sc == '游戏':
                 pad_panel(f)
+            else:
+                pnl = Panel(f, 'PS 键截图', 'SCREENSHOT', accent=CYAN); pnl.pack(fill='x', pady=(0, px(10)))
+                ps_screenshot_controls(pnl.body)
 
     settings_page = page('设置', scroll=True)
     scene_frames = {}
