@@ -22,7 +22,7 @@ from selfcheck import TL_KEYS
 from haptic_dsp import FastSOS, HapticEngine, HOP, GRIP_PROFILES, TRIGGER_PROFILES, RawSpeaker, SPEAKER_MODES, SPEAKER_MODE_ALIAS, HAPTIC_STYLES
 from button_haptics import ButtonClicks
 from game_caps import GameCaps, NOT_GAMES
-from pad_input import InputFilter, ButtonMap
+from pad_input import InputFilter, ButtonMap, KeyOutput, MacroRunner
 from ps_screenshot import PSScreenshot, mask_ps_button, DEFAULT_MODE as SHOT_DEFAULT_MODE
 from voice_gate import suppression_enabled
 from takeover import VirtualDS4, VirtualX360, Isolation, IsolationUnavailable, RumbleCoil, fuse, FUSION_ALIAS
@@ -494,8 +494,17 @@ class Runner:
         native = mode == '原生透传'                 # virtual DualSense: game's own triggers + haptics
         xbox = mode == 'Xbox'                       # virtual Xbox pad: games that only accept Xbox controllers
         takeover = mode == '接管' or native or xbox  # any mode that hides the real pad
-        button_map = ButtonMap(self.start_cfg.get('button_map') if takeover else None)
+        button_map = ButtonMap(self.cfg.get('button_map'))
+        key_out = KeyOutput()
+        last_direct_keys = set()
+        def sync_keys(direct=None):
+            nonlocal last_direct_keys
+            if direct is not None:
+                last_direct_keys = set(direct)
+            key_out.sync(last_direct_keys | macro_runner.active_key_targets())
+        macro_runner = MacroRunner(on_key_change=lambda: sync_keys())
         logical_report = bytes([1, 128, 128, 128, 128, 0, 0, 0, 8, 0])
+        last_phys_report = logical_report
         fg = ''
         shot_click = threading.Event()
         ps_shot = PSScreenshot(self.log, on_trigger=shot_click.set)
@@ -510,6 +519,8 @@ class Runner:
                 self.log(f"手柄固件：fw {fw['fw']:08x} / hw {fw['hw']:08x} / update {fw['update']:04x} / {fw['date']} {fw['time']}")
 
             def observe_input(report):
+                nonlocal last_phys_report
+                last_phys_report = report
                 current = vision
                 if current is not None:
                     current.notify_input(report)
@@ -517,6 +528,11 @@ class Runner:
                     ps_shot.observe(report, mode=self.cfg.get('ps_screenshot_mode', SHOT_DEFAULT_MODE), game=fg)
                 else:
                     ps_shot.reset()
+                bm = button_map
+                if bm.has_macros:
+                    macro_runner.update(bm.active_macro_triggers(report))
+                if bm.has_key_targets or bm.has_macros:
+                    sync_keys(bm.active_key_targets(report))
 
             default_id = None; saved_default_id = None; saved_default_name = ''
             if native or not self.cfg.get('source_hint'):
@@ -541,19 +557,24 @@ class Runner:
                     self.log(str(exc) + ' 已切到普通模式，声音震动可用，游戏直接连接真手柄。')
                     native = takeover = False
                     mode = '普通'
-                    button_map = ButtonMap()
             if takeover:
                 vpad = VirtualDualSense(self.log) if native else VirtualX360() if xbox else VirtualDS4()
                 vpad.open()
                 self.pad_filter = InputFilter(self.cfg.get('stick_dz_l', 0.0), self.cfg.get('stick_dz_r', 0.0), self.cfg.get('gyro_bias') or (0, 0, 0))
                 def forward_input(report):
-                    nonlocal logical_report
+                    nonlocal logical_report, last_phys_report
+                    last_phys_report = report
                     if self.cfg.get('ps_screenshot'):
                         ps_shot.observe(report, mode=self.cfg.get('ps_screenshot_mode', SHOT_DEFAULT_MODE), game=fg)
                         report = mask_ps_button(report)
                     else:
                         ps_shot.reset()
-                    logical_report = button_map.apply(self.pad_filter.apply(report))
+                    bm = button_map
+                    if bm.has_macros:
+                        macro_runner.update(bm.active_macro_triggers(report))
+                    if bm.has_key_targets or bm.has_macros:
+                        sync_keys(bm.active_key_targets(report))
+                    logical_report = bm.apply(self.pad_filter.apply(report), extra_pad=macro_runner.active_pad_buttons())
                     current = vision
                     if current is not None:
                         current.notify_input(logical_report)
@@ -855,6 +876,12 @@ class Runner:
                         spk_eq = self.cfg.get('speaker_eq', '原味'); spk_assert = 0.0   # output path applies at once
                         if self.pad_filter is not None:
                             self.pad_filter.configure(self.cfg.get('stick_dz_l', 0.0), self.cfg.get('stick_dz_r', 0.0), self.cfg.get('gyro_bias') or (0, 0, 0))
+                        new_bm = ButtonMap(self.cfg.get('button_map'))
+                        if new_bm.bindings != button_map.bindings:
+                            macro_runner.stop_all()
+                            key_out.release_all()
+                            last_direct_keys = set()
+                            button_map = new_bm
                         if spk is None and spk_mode != '关闭':
                             spk = RawSpeaker()
                         elif spk_mode == '关闭':
@@ -933,11 +960,11 @@ class Runner:
                             trigger_input = (lambda: vpad.trigger_input) if native else (lambda: (hid.l2 / 255, hid.r2 / 255))
                             hat_input = lambda: hid.dpad
                             held_input = lambda: hid.held
-                            if takeover and button_map.bindings:
-                                hat_input = lambda: logical_report[8] & 15
-                                held_input = lambda: (logical_report[8] >> 4) | ((logical_report[9] & 3) << 4)
+                            if takeover:
+                                hat_input = lambda: (logical_report[8] & 15) if button_map.bindings else hid.dpad
+                                held_input = lambda: ((logical_report[8] >> 4) | ((logical_report[9] & 3) << 4)) if button_map.bindings else hid.held
                                 if not native:
-                                    trigger_input = lambda: (logical_report[5] / 255, logical_report[6] / 255)
+                                    trigger_input = lambda: (logical_report[5] / 255, logical_report[6] / 255) if button_map.bindings else (hid.l2 / 255, hid.r2 / 255)
                             vision = WWVision(trigger_input, dpad=hat_input,
                                               buttons=held_input, trace_path=tp, mem=proc_mem_mb,
                                               crops_dir=cd, shots_dir=sd, fps=10, bike=True, skills=skills,
@@ -947,7 +974,7 @@ class Runner:
                             if native:
                                 vpad.bike_context = bike_context
                             vision.start()
-                press = hid.poll_input(observe_input if (vision is not None or self.cfg.get('ps_screenshot')) else None)
+                press = hid.poll_input(observe_input if not takeover else None)
                 self.stats['battery'] = hid.battery
                 new_bike_mode = bike_context() if vision is not None else 'other'
                 if new_bike_mode != bike_mode:
@@ -1298,7 +1325,8 @@ class Runner:
                 self.stats.update(level=eng.level, trigger=trig, grip=(gpk_l, gpk_r), speaker=spk_peak, xruns=out.xruns, press=(hid.l2 / 255, hid.r2 / 255), active=active, rumble=(large, small),
                                   vpad=((vpad.frames['in'], vpad.frames[1] + vpad.frames[3]) if native else
                                         (vpad.updates, vpad.feedbacks)) if vpad else None,
-                                  native_trig=(game_l is not None and game_l[0] not in (0, 5), game_r is not None and game_r[0] not in (0, 5)))
+                                  native_trig=(game_l is not None and game_l[0] not in (0, 5), game_r is not None and game_r[0] not in (0, 5)),
+                                  pressed_buttons=tuple(sorted(button_map.pressed_sources(last_phys_report))))
         except Exception as exc:
             error = str(exc); self.log('出错：' + error); (ROOT / 'last-error.txt').write_text(traceback.format_exc(), 'utf8')
         finally:
@@ -1309,7 +1337,7 @@ class Runner:
             except Exception: pass
             if vision is not None:
                 vision.stop()
-            for o in (watcher, spk_clip, volume, hid, vpad):
+            for o in (watcher, spk_clip, volume, hid, vpad, macro_runner, key_out):
                 try:
                     if o: o.close()
                 except Exception: pass

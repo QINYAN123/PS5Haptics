@@ -944,7 +944,7 @@ def test_button_map():
     from ww_bike import BikeInput
 
     neutral = bytearray(64)
-    neutral[0], neutral[8], neutral[10] = 1, 8, 7
+    neutral[0], neutral[8], neutral[10] = 1, 8, 0
     neutral[1:5] = bytes([128]*4)
     neutral[12:] = bytes(range(52))
     def held(key):
@@ -958,7 +958,7 @@ def test_button_map():
             byte, bit = BUTTONS[key][:2]
             data[byte] |= bit
         return data
-    assert ButtonMap({'R1': 'R2'}).apply(neutral) is neutral
+    assert ButtonMap({'R1': 'R1'}).apply(neutral) is neutral
     for a, b in combinations(BUTTON_LABELS, 2):
         mapper = ButtonMap(ButtonMap().swap(a, b))
         for physical, target in ((a,b),(b,a)):
@@ -1413,6 +1413,200 @@ def test_v2331_ps_screenshot():
         root.destroy()
 
 
+def test_v2332_free_button_mapping_and_key_output():
+    from contextlib import ExitStack
+    from tempfile import TemporaryDirectory
+    from unittest.mock import Mock, patch
+    import pad_input as PI
+    import ps5_haptics_app as app
+    from speaker_safety import SpeakerSafety
+    import ui_scifi
+
+    neutral = report()
+
+    # 1) Free single-key and many-to-one mapping: mute -> circle (OR with physical circle), R1 -> R2 (MAX trigger).
+    bm = PI.ButtonMap({'mute': 'circle', 'R1': 'R2', 'L3': PI.NONE_TARGET})
+    assert bm.uses_right_shoulder and not bm.has_key_targets
+    r_mute = bytearray(neutral); r_mute[10] = 0x05   # PS (0x01) + mute (0x04)
+    out = bm.apply(bytes(r_mute))
+    assert (out[8] & 0x40) and (out[10] & 0x04) == 0 and (out[10] & 0x01) == 0x01   # PS untouched, mute unlatched -> circle pressed
+    r_r1 = bytearray(neutral); r_r1[9] = 0x02          # physical R1
+    out_r1 = bm.apply(bytes(r_r1))
+    assert out_r1[6] == 255 and (out_r1[9] & 0x08) and not (out_r1[9] & 0x02)
+    # Disabled L3 emits nothing.
+    r_l3 = bytearray(neutral); r_l3[9] = 0x40
+    assert (bm.apply(bytes(r_l3))[9] & 0x40) == 0
+
+    # 2) Arbitrary 3-cycle without swap.
+    cyc = PI.ButtonMap({'square': 'cross', 'cross': 'circle', 'circle': 'square'})
+    assert (cyc.apply(report(face=0x18))[8] & 0xF0) == 0x20    # square -> cross
+    assert (cyc.apply(report(face=0x28))[8] & 0xF0) == 0x40    # cross -> circle
+    assert (cyc.apply(report(face=0x48))[8] & 0xF0) == 0x10    # circle -> square
+
+    # 3) Keyboard / mouse targets, keysym parsing, and KeyOutput sync/release_all.
+    assert PI.keysym_to_target('space') == 'key:SPACE'
+    assert PI.keysym_to_target('Escape') == 'key:ESC'
+    assert PI.keysym_to_target('Shift_L') == 'key:SHIFT'
+    assert PI.keysym_to_target('a') == 'key:A'
+    kbm = PI.ButtonMap({'mute': 'key:SPACE', 'touchpad': 'mouse:left', 'cross': 'key:SPACE'})
+    assert kbm.has_key_targets
+    r_k = bytearray(neutral); r_k[10] = 0x06   # touchpad + mute
+    assert kbm.active_key_targets(bytes(r_k)) == {'key:SPACE', 'mouse:left'}
+    # Masked out from virtual gamepad channels while preserving PS bit.
+    assert (kbm.apply(bytes(r_k))[10] & 0x06) == 0
+
+    sent_events = []
+    ko = PI.KeyOutput(sender=lambda t, p: sent_events.append((t, p)))
+    ko.sync({'key:SPACE'})
+    ko.sync({'key:SPACE', 'mouse:left'})
+    ko.sync({'mouse:left'})
+    ko.close()
+    assert ('key:SPACE', True) in sent_events and ('key:SPACE', False) in sent_events
+    assert ('mouse:left', True) in sent_events and ('mouse:left', False) in sent_events
+
+    # 4) Live hot-reload of button_map in Runner without restart, plus auto-release on stop.
+    cfg = dict(app.DEFAULTS, mode='原生透传', capture='系统', speaker_mode='关闭', source_hint='loop',
+               pbz_fx=False, ww_fx=False, ww_vision=False, record_native=False,
+               button_map={'mute': 'cross'})
+    runner = app.Runner(cfg, lambda _m: None)
+    clock_r = [100.0]
+    hid, engine, vpad, iso = Mock(), Mock(), Mock(), Mock()
+    hid.firmware_info.return_value = None
+    hid.read_error = None
+    hid.l2 = hid.r2 = 0
+    hid.last = (None, None)
+    hid.reopen_count = 0
+    hid.poll_input.return_value = (0.0, 0.0)
+    hid.buttons.last_action = -100.0
+    hid.buttons.drain.return_value = ()
+    engine.process.side_effect = lambda l, r, _: (l, r, (0.0, 0.0))
+    vpad.feedback.return_value = ((0, 0), False, None)
+    vpad.wave.pull.return_value = (np.zeros(app.HOP, np.float32), np.zeros(app.HOP, np.float32))
+    vpad.triggers.return_value = (None, None, 0)
+    vpad.spk_peak = 0
+    vpad.frames = {'in': 0, 1: 0, 3: 0}
+    vpad.trigger_press_times = (None, None)
+    forwarded = []
+    vpad.forward.side_effect = lambda r: forwarded.append(r)
+    reader_cb = [None]
+    hid.start_reader.side_effect = lambda cb, _l=None: reader_cb.__setitem__(0, cb)
+
+    class FakeOut:
+        dev = {'name': 'test pad'}
+        failure = None
+        xruns = 0
+        overruns = 0
+        _use_ring = True
+        speaker_safety = SpeakerSafety()
+        def buffered_s(self): return 0.030
+        def feed(self, *a, **kw): pass
+        def close(self): pass
+
+    r_mute_only = bytearray(neutral); r_mute_only[10] = 0x04
+    step = [0]
+    def get(timeout):
+        step[0] += 1
+        clock_r[0] += 0.6
+        if step[0] == 1:
+            reader_cb[0](bytes(r_mute_only))            # initial: mute -> cross
+            cfg['button_map'] = {'mute': 'circle'}      # live-update without restart
+            runner.live_ver += 1
+        elif step[0] == 2:
+            reader_cb[0](bytes(r_mute_only))            # now: mute -> circle
+        else:
+            runner.stop_ev.set()
+        return np.zeros(2 * app.HOP, np.float32)
+
+    src = {'name': 'loop', 'defaultSampleRate': app.RATE, 'maxInputChannels': 2}
+    with TemporaryDirectory() as tmp, ExitStack() as ctx:
+        for name, value in [('rescan', Mock()), ('foreground_window', lambda: 1), ('foreground_exe', lambda *_: ''),
+                            ('HapticOut', Mock(return_value=FakeOut())), ('DualSenseHID', Mock(return_value=hid)),
+                            ('VirtualDualSense', Mock(return_value=vpad)), ('Isolation', Mock(return_value=iso)),
+                            ('pa_end', Mock()), ('HapticEngine', Mock(return_value=engine)), ('ROOT', pathlib.Path(tmp))]:
+            ctx.enter_context(patch.object(app, name, value))
+        ctx.enter_context(patch.object(runner, '_open_loopback', return_value=(Mock(), src, Mock())))
+        ctx.enter_context(patch.object(runner.q, 'get', side_effect=get))
+        ctx.enter_context(patch.object(app.time, 'monotonic', side_effect=lambda: clock_r[0]))
+        runner.run()
+        assert not (pathlib.Path(tmp) / 'last-error.txt').exists()
+    assert len(forwarded) == 2
+    assert (forwarded[0][8] & 0xF0) == 0x20             # cross
+    assert (forwarded[1][8] & 0xF0) == 0x40             # circle after live update
+
+    # 5) Simultaneous combo outputs: pad combo, key combo, and mixed pad+key combo.
+    combo_bm = PI.ButtonMap({'mute': 'combo:R1+triangle', 'touchpad': 'combo:key:CTRL+key:C', 'create': 'combo:L1+key:SPACE'})
+    assert combo_bm.uses_right_shoulder and combo_bm.has_key_targets
+    r_m = bytearray(neutral); r_m[10] = 0x04
+    out_m = combo_bm.apply(bytes(r_m))
+    assert (out_m[9] & 0x02) and (out_m[8] & 0x80) and (out_m[10] & 0x04) == 0
+    r_tc = bytearray(neutral); r_tc[10] = 0x02; r_tc[9] = 0x10   # touchpad + create
+    assert combo_bm.active_key_targets(bytes(r_tc)) == {'key:CTRL', 'key:C', 'key:SPACE'}
+    out_tc = combo_bm.apply(bytes(r_tc))
+    assert (out_tc[9] & 0x01) and (out_tc[9] & 0x10) == 0 and (out_tc[10] & 0x02) == 0
+
+    # 6) Dual-button chord triggers suppress their constituent physical keys when both are held.
+    chord_bm = PI.ButtonMap({'L1+circle': 'key:F12', 'L1+triangle': 'combo:R1+triangle'})
+    assert chord_bm.has_key_targets and chord_bm.uses_right_shoulder
+    r_l1_only = bytearray(neutral); r_l1_only[9] = 0x01
+    assert (chord_bm.apply(bytes(r_l1_only))[9] & 0x01) and chord_bm.active_key_targets(bytes(r_l1_only)) == set()
+    r_l1_circ = bytearray(neutral); r_l1_circ[9] = 0x01; r_l1_circ[8] = 0x48
+    out_ch = chord_bm.apply(bytes(r_l1_circ))
+    assert (out_ch[9] & 0x01) == 0 and (out_ch[8] & 0x40) == 0   # L1 & circle suppressed while F12 fires
+    assert chord_bm.active_key_targets(bytes(r_l1_circ)) == {'key:F12'}
+
+    # 7) Sequential / repeat MacroRunner tests (both pad and keyboard/mouse steps).
+    macro_spec = PI.normalize_macro({
+        'type': 'macro', 'name': '二连', 'repeat': False,
+        'steps': [
+            {'keys': ['R1', 'key:SPACE'], 'hold_ms': 30, 'wait_ms': 25},
+            {'keys': ['triangle'], 'hold_ms': 30, 'wait_ms': 0},
+        ],
+    })
+    assert macro_spec is not None
+    m_bm = PI.ButtonMap({'mute': macro_spec})
+    assert m_bm.has_macros and m_bm.has_key_targets
+    assert m_bm.active_macro_triggers(bytes(r_m)) == {'mute': macro_spec}
+    assert m_bm.apply(bytes(r_m))[10] & 0x04 == 0
+
+    m_events = []
+    mr = PI.MacroRunner(on_key_change=lambda: m_events.append((sorted(mr.active_pad_buttons()), sorted(mr.active_key_targets()))))
+    mr.update({'mute': macro_spec})
+    seen_pad = set(); seen_key = set()
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and (not {'R1', 'triangle'} <= seen_pad or 'key:SPACE' not in seen_key):
+        seen_pad |= mr.active_pad_buttons()
+        seen_key |= mr.active_key_targets()
+        time.sleep(0.005)
+    assert {'R1', 'triangle'} <= seen_pad and 'key:SPACE' in seen_key, (seen_pad, seen_key)
+    # Wait for one-shot completion -> all released.
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and (mr.active_pad_buttons() or mr.active_key_targets()):
+        time.sleep(0.01)
+    assert mr.active_pad_buttons() == set() and mr.active_key_targets() == set()
+    mr.close()
+
+    # Repeat (Turbo) macro stops immediately on trigger release.
+    turbo = PI.normalize_macro({'type': 'macro', 'name': '', 'repeat': True,
+                                'steps': [{'keys': ['cross'], 'hold_ms': 25, 'wait_ms': 25}]})
+    mr2 = PI.MacroRunner()
+    mr2.update({'mute': turbo})
+    time.sleep(0.06)
+    mr2.update({})
+    time.sleep(0.05)
+    assert mr2.active_pad_buttons() == set()
+    mr2.close()
+
+    # 8) UI builds cleanly with combos, macros and chords, and switches through workbench views without error.
+    root = ui_scifi.run_ui(
+        dict(app.DEFAULTS, button_map={'mute': 'combo:R1+triangle', 'L3': 'none', 'R3': macro_spec, 'L1+circle': 'key:F12'}),
+        ui_scifi.DemoRunner, lambda _c: None, lambda: '', None,
+    )
+    assert '按键映射' in root._pages
+    root._show('按键映射')
+    root.update_idletasks()
+    root.destroy()
+
+
 if __name__ == '__main__':
     test_scene_suppression()
     test_proc_loopback_multi_pid_and_stickiness()
@@ -1421,6 +1615,7 @@ if __name__ == '__main__':
     test_v2329_trigger_fixes()
     test_v2330_speaker_stability()
     test_v2331_ps_screenshot()
+    test_v2332_free_button_mapping_and_key_output()
     test_button_map()
     test_game_music_gate()
     test_silent_source_releases_audio_triggers()

@@ -692,7 +692,9 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     msgs = queue.Queue(); runner = {'r': None, 't': None}
     pbz = {'status': None, 'started': None, 'checking': False, 'state': 'checking', 'notice': None}
 
-    from pad_input import BUTTON_LABELS, ButtonMap
+    from pad_input import (BUTTON_LABELS, TARGET_BUTTONS, NONE_TARGET, MOUSE_TARGETS, ButtonMap,
+                           target_label, source_label, keysym_to_target, parse_combo_target, make_combo_target,
+                           is_combo_target, is_macro_target, normalize_macro, make_chord_source, parse_source, is_key_target)
     from voice_gate import suppression_enabled
     V = {
         'grip_profile': tk.StringVar(value=cfg['grip_profile']), 'trigger_profile': tk.StringVar(value=cfg['trigger_profile']),
@@ -813,7 +815,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         stop() if running() else start()
 
     # settings that the running engine picks up live (within 0.5 s) vs the ones that need a restart
-    RESTART_KEYS = {'button_map': '按键映射', 'mode': '连接方式', 'pbz_fx': '影之刃零事件特调', 'ww_fx': '鸣潮事件特调',
+    RESTART_KEYS = {'mode': '连接方式', 'pbz_fx': '影之刃零事件特调', 'ww_fx': '鸣潮事件特调',
                     'ww_vision': '鸣潮扳机', 'ww_skill_icons': '按技能图标就绪', 'ww_skill_shadow': '鸣潮识别对照记录', 'record_native': '录制调校数据', 'foreground_exe': '指定前台游戏',
                     'pbz_log_dir': '事件日志目录'}
     live = {'job': None}
@@ -1019,7 +1021,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     main = tk.Frame(root, bg=BG); main.pack(fill='both', expand=True, padx=px(14), pady=(px(10), 0))
     side = tk.Canvas(main, width=px(160), bg=BG, highlightthickness=0, bd=0); side.pack(side='left', fill='y')
     pages_host = tk.Frame(main, bg=BG); pages_host.pack(side='left', fill='both', expand=True, padx=(px(12), 0))
-    NAV = [('总览', 'DASHBOARD', '◈'), ('设置', 'SETTINGS', '⚙'), ('游戏适配', 'GAMES', '⬢'), ('系统', 'SYSTEM', '✚'), ('日志', 'LOG', '≡')]
+    NAV = [('总览', 'DASHBOARD', '◈'), ('设置', 'SETTINGS', '⚙'), ('按键映射', 'MAPPING', '❖'), ('游戏适配', 'GAMES', '⬢'), ('系统', 'SYSTEM', '✚'), ('日志', 'LOG', '≡')]
     cur = {'p': '总览', 'hover': None}; pages = {}
 
     def draw_side(e=None):
@@ -1075,6 +1077,8 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
 
     def show(name):
         name = {'适配库': '游戏适配'}.get(name, name)
+        if name != '按键映射' and 'stop_record' in map_state:
+            map_state['stop_record']()
         cur['p'] = name
         for n, f in pages.items():
             f.pack_forget()
@@ -1440,41 +1444,29 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
 
     map_summary = tk.StringVar()
     map_keys = {label: key for key, label in BUTTON_LABELS.items()}
+    map_state = {'selected': 'R1', 'recording': False, 'pressed': (), 'refresh_ui': lambda: None}
 
     def show_mapping():
         mapping = ButtonMap(cfg.get('button_map')).bindings
-        pairs = (f'{BUTTON_LABELS[key]} → {BUTTON_LABELS[target]}' for key, target in mapping.items())
+        pairs = (f'{source_label(key, tr)} → {target_label(target, tr)}' for key, target in mapping.items())
         map_summary.set('     '.join(pairs) or tr('原始键位'))
+        map_state['refresh_ui']()
+
+    def save_button_map(mapping):
+        cfg['button_map'] = mapping
+        show_mapping()
+        apply_live()
 
     def mapping_panel(f):
         pnl = Panel(f, '按键映射', 'BUTTON MAP', accent=CYAN)
         pnl.pack(fill='x', pady=(0, px(10)))
-        tk.Label(pnl.body, text='选择两个实体键，交换它们发给游戏的输入。原生透传、接管和虚拟 Xbox 支持改键；普通模式由游戏直接读取实体手柄。',
+        tk.Label(pnl.body, text='支持将 PS5 任意按键自由映射到其他手柄键、键盘鼠标或设为禁用（实时生效，无需重启）。原生透传、接管和虚拟 Xbox 支持全部改键；普通模式支持键盘/鼠标映射。',
                  bg=PANEL, fg=DIM, font=(ZH, 9), anchor='w', justify='left', wraplength=px(870)).pack(fill='x')
-        row = tk.Frame(pnl.body, bg=PANEL)
-        row.pack(anchor='w', pady=px(6))
-        first, second = tk.StringVar(value='R1'), tk.StringVar(value='R2')
-        for var in (first, second):
-            picker = tk.OptionMenu(row, var, *map_keys)
-            picker.configure(width=8, bg=PANEL2, fg=TEXT, highlightthickness=0)
-            picker.pack(side='left', padx=(0, px(8)))
-
-        def save(mapping):
-            cfg['button_map'] = mapping
-            show_mapping()
-            apply_live()
-
-        def swap():
-            a, b = map_keys[first.get()], map_keys[second.get()]
-            if a != b:
-                save(ButtonMap(cfg.get('button_map')).swap(a, b))
-
-        NeonButton(row, '交换键位', swap, w=112, h=32, size=10).pack(side='left', padx=px(4))
-        NeonButton(row, '恢复原始键位', lambda: save({}), w=142, h=32, size=10).pack(side='left', padx=px(4))
         tk.Label(pnl.body, textvariable=map_summary, bg=PANEL, fg=CYAN, font=(ZH, 10),
-                 anchor='w', justify='left', wraplength=px(890)).pack(fill='x')
-        tk.Label(pnl.body, text='映射在下次启动触感引擎时生效。自定义 R1 或 R2 后，鸣潮摩托优先使用你的键位。',
-                 bg=PANEL, fg=DIM, font=(ZH, 9), anchor='w', wraplength=px(880)).pack(fill='x')
+                 anchor='w', justify='left', wraplength=px(890)).pack(fill='x', pady=(px(6), px(6)))
+        row = tk.Frame(pnl.body, bg=PANEL); row.pack(anchor='w')
+        NeonButton(row, '前往按键映射编辑器', lambda: show('按键映射'), w=186, h=34, size=10, color=CYAN, filled=True).pack(side='left', padx=(0, px(8)))
+        NeonButton(row, '恢复原始键位', lambda: save_button_map({}), w=142, h=34, size=10).pack(side='left')
 
     show_mapping()
 
@@ -1791,6 +1783,567 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         show_scene_settings()
         msgs.put(f"已切换到「{V['scene'].get()}」场景" + ('（已实时生效）' if running() else '，点右上角「启动」开始。'))
     V['scene'].trace_add('write', scene_changed)
+
+    # ---- interactive free button-mapping page
+    mapping_page = page('按键映射', scroll=True)
+
+    def build_mapping_page(f):
+        def style_menu(picker, fg_col=CYAN):
+            picker.configure(bg=PANEL2, fg=fg_col, activebackground=mix(PANEL2, CYAN, 0.22),
+                             activeforeground=TEXT, highlightthickness=1, highlightbackground=LINE2,
+                             relief='flat', bd=0, font=(ZH, 9, 'bold'), cursor='hand2')
+            picker['menu'].configure(bg=PANEL2, fg=TEXT, activebackground=mix(PANEL2, CYAN, 0.28),
+                                     activeforeground=CYAN, relief='flat', bd=0, font=(ZH, 9))
+
+        top = Panel(f, '自由按键映射', 'FREE REMAPPING', accent=CYAN); top.pack(fill='x', pady=(0, px(10)))
+        intro = tk.Frame(top.body, bg=PANEL); intro.pack(fill='x', pady=(0, px(6)))
+        tk.Label(intro, text='支持自由单键改键、多键映射、键盘鼠标绑定、同时组合键、顺序连招宏及双键组合触发。',
+                 bg=PANEL, fg=DIM, font=(ZH, 9), anchor='w').pack(side='left')
+        tk.Label(intro, text='● 实时生效 · 无需重启', bg=PANEL, fg=GREEN, font=(ZH, 9, 'bold')).pack(side='right')
+
+        sum_box = tk.Frame(top.body, bg=PANEL2, highlightthickness=1, highlightbackground=LINE)
+        sum_box.pack(fill='x', pady=(0, px(8)))
+        tk.Label(sum_box, textvariable=map_summary, bg=PANEL2, fg=CYAN, font=(ZH, 9, 'bold'),
+                 anchor='w', justify='left', wraplength=px(880)).pack(fill='x', padx=px(10), pady=px(6))
+
+        qrow = tk.Frame(top.body, bg=PANEL); qrow.pack(fill='x')
+        tk.Label(qrow, text='快速互换', bg=PANEL, fg=DIM, font=(ZH, 9)).pack(side='left', padx=(0, px(6)))
+        first, second = tk.StringVar(value=BUTTON_LABELS['R1']), tk.StringVar(value=BUTTON_LABELS['R2'])
+        key_by_disp = {tr(lbl): key for key, lbl in BUTTON_LABELS.items()}
+        p1 = tk.OptionMenu(qrow, first, *key_by_disp); p1.configure(width=6); style_menu(p1); p1.pack(side='left')
+        tk.Label(qrow, text='⇄', bg=PANEL, fg=DIM, font=(ZH, 10, 'bold')).pack(side='left', padx=px(4))
+        p2 = tk.OptionMenu(qrow, second, *key_by_disp); p2.configure(width=6); style_menu(p2); p2.pack(side='left', padx=(0, px(8)))
+
+        def do_swap():
+            a, b = key_by_disp.get(first.get()), key_by_disp.get(second.get())
+            if a and b and a != b:
+                save_button_map(ButtonMap(cfg.get('button_map')).swap(a, b))
+
+        def preset_xo():
+            save_button_map(ButtonMap(cfg.get('button_map')).swap('cross', 'circle'))
+
+        def preset_shoulders():
+            bm = ButtonMap(cfg.get('button_map')).swap('L1', 'L2')
+            save_button_map(ButtonMap(bm).swap('R1', 'R2'))
+
+        NeonButton(qrow, '互换两键', do_swap, w=92, h=30, size=9).pack(side='left', padx=(0, px(10)))
+        NeonButton(qrow, '× ↔ ○ 互换', preset_xo, w=104, h=30, size=9, color=BLUE).pack(side='left', padx=(0, px(6)))
+        NeonButton(qrow, 'L1/R1 ↔ L2/R2', preset_shoulders, w=128, h=30, size=9, color=BLUE).pack(side='left', padx=(0, px(6)))
+        NeonButton(qrow, '恢复全部默认', lambda: save_button_map({}), w=118, h=30, size=9, color=MAG).pack(side='right')
+
+        # Interactive stylized DualSense layout diagram
+        pad_pnl = Panel(f, 'PS5 手柄键位示意图（点击任意按键配置）', 'DUALSENSE LAYOUT', accent=CYAN)
+        pad_pnl.pack(fill='x', pady=(0, px(8)))
+        cv = tk.Canvas(pad_pnl.body, width=px(860), height=px(276), bg=mix(BG, PANEL, 0.5),
+                       highlightthickness=1, highlightbackground=LINE2)
+        cv.pack(fill='x', pady=(0, px(2)))
+
+        LAYOUT = {
+            'L2': (172, 22, 82, 26), 'L1': (172, 54, 82, 26),
+            'R2': (688, 22, 82, 26), 'R1': (688, 54, 82, 26),
+            'create': (302, 88, 60, 26), 'touchpad': (430, 108, 156, 58), 'options': (558, 88, 60, 26),
+            'up': (206, 108, 52, 26), 'down': (206, 174, 52, 26), 'left': (148, 141, 52, 26), 'right': (264, 141, 52, 26),
+            'triangle': (654, 108, 52, 26), 'cross': (654, 174, 52, 26), 'square': (596, 141, 52, 26), 'circle': (712, 141, 52, 26),
+            'L3': (314, 208, 92, 34), 'R3': (546, 208, 92, 34), 'mute': (430, 214, 92, 30),
+        }
+        SYM_ACCENT = {'triangle': GREEN, 'circle': '#ff5c8d', 'cross': '#4ea8ff', 'square': '#c47cff'}
+        node_items = {}
+        hover_key = {'k': None}
+
+        def stop_record():
+            if map_state['recording']:
+                map_state['recording'] = False
+                try:
+                    root.unbind_all('<KeyPress>')
+                except Exception:
+                    pass
+                if map_state.get('rec_btn') is not None:
+                    map_state['rec_btn'].config_look(text='按键盘录制任意键', color=AMBER, filled=False)
+
+        def select_source(key, sync_tab=True):
+            stop_record()
+            map_state['selected'] = key
+            if sync_tab and 'sync_editor' in map_state:
+                map_state['sync_editor'](key)
+            refresh_mapping_ui()
+
+        def draw_pad_diagram(e=None):
+            cv.delete('all')
+            node_items.clear()
+            w = max(px(640), cv.winfo_width())
+            H = px(276)
+            sx = w / 860.0
+            sy = H / 276.0
+            # Subtle cyber grid lines
+            for gy in (70, 138, 206):
+                cv.create_line(px(14), gy * sy, w - px(14), gy * sy, fill=mix(BG, LINE, 0.45), dash=(2, 6))
+            cv.create_line(430 * sx, px(10), 430 * sx, H - px(22), fill=mix(BG, LINE, 0.35), dash=(2, 6))
+            # Outer chassis body shell
+            shell = [
+                (132, 74), (264, 68), (344, 64), (516, 64), (596, 68), (728, 74),
+                (776, 124), (796, 224), (756, 252), (694, 244), (626, 202),
+                (574, 202), (496, 208), (364, 208), (286, 202), (234, 202),
+                (166, 244), (104, 252), (64, 224), (84, 124),
+            ]
+            pts = [v for x, y in shell for v in (x * sx, y * sy)]
+            cv.create_polygon(pts, fill=mix(PANEL, BG, 0.32), outline=mix(LINE2, CYAN, 0.32), width=2, smooth=True)
+            # D-pad cross base + Face base
+            cv.create_oval(134 * sx, 92 * sy, 278 * sx, 190 * sy, fill='', outline=mix(LINE, CYAN, 0.16), width=1)
+            cv.create_oval(582 * sx, 92 * sy, 726 * sx, 190 * sy, fill='', outline=mix(LINE, MAG, 0.16), width=1)
+            # Stick concentric base rings
+            for scx in (314, 546):
+                cv.create_oval((scx - 50) * sx, 184 * sy, (scx + 50) * sx, 232 * sy, fill='', outline=LINE2, width=1)
+            # Touchpad lightbar accents
+            cv.create_line(350 * sx, 80 * sy, 350 * sx, 134 * sy, fill=CYAN, width=px(2))
+            cv.create_line(510 * sx, 80 * sy, 510 * sx, 134 * sy, fill=CYAN, width=px(2))
+            # Center PS emblem badge (non-clickable reserved indicator)
+            cv.create_oval(412 * sx, 148 * sy, 448 * sx, 184 * sy, fill=PANEL, outline=LINE2, width=1)
+            cv.create_text(430 * sx, 166 * sy, text='PS', fill=DIM, font=(NUM, 9, 'bold'))
+
+            for key, (cx, cy, bw, bh) in LAYOUT.items():
+                x0, y0 = (cx - bw / 2) * sx, (cy - bh / 2) * sy
+                x1, y1 = (cx + bw / 2) * sx, (cy + bh / 2) * sy
+                tag = f'btn_{key}'
+                box = cv.create_polygon(chamfer(x0, y0, x1, y1, max(3, int(5 * sy))), fill=PANEL, outline=LINE2, width=1, tags=tag)
+                t_src = cv.create_text(cx * sx, cy * sy - (5.5 * sy), text=tr(BUTTON_LABELS[key]), fill=TEXT, font=(ZH, 9, 'bold'), tags=tag)
+                t_dst = cv.create_text(cx * sx, cy * sy + (6.5 * sy), text='', fill=FAINT, font=(ZH, 8), tags=tag)
+                node_items[key] = (box, t_src, t_dst)
+                cv.tag_bind(tag, '<Button-1>', lambda _ev, k=key: select_source(k))
+                cv.tag_bind(tag, '<Enter>', lambda _ev, k=key: (hover_key.update(k=k), cv.configure(cursor='hand2'), update_diagram_states()))
+                cv.tag_bind(tag, '<Leave>', lambda _ev, k=key: (hover_key.update(k=None if hover_key['k'] == k else hover_key['k']), cv.configure(cursor=''), update_diagram_states()))
+
+            # Legend at bottom
+            cv.create_text(w // 2, H - px(10),
+                           text=tr('青=当前编辑   绿=实机按压   橙=单键/键鼠映射   蓝=组合键/连招宏   红=已禁用   PS 键系统/截图保留'),
+                           fill=DIM, font=(ZH, 8))
+            update_diagram_states()
+
+        def update_diagram_states():
+            bm_now = ButtonMap(cfg.get('button_map'))
+            bindings = bm_now.single_bindings
+            chord_srcs = {p for ch in bm_now.chord_bindings for p in parse_source(ch)}
+            sel = map_state['selected']
+            pressed = set(map_state['pressed'])
+            hov = hover_key['k']
+            for key, (box, t_src, t_dst) in node_items.items():
+                dst = bindings.get(key)
+                is_sel = key == sel
+                is_down = key in pressed
+                is_hov = key == hov
+                is_special = dst is not None and (is_combo_target(dst) or is_macro_target(dst))
+                if is_down:
+                    fill, out, lw = mix(PANEL2, GREEN, 0.38), GREEN, 2
+                elif is_sel:
+                    fill, out, lw = mix(PANEL2, CYAN, 0.28), CYAN, 2
+                elif dst == NONE_TARGET:
+                    fill, out, lw = mix(PANEL, MAG, 0.18), MAG, 1
+                elif is_special:
+                    fill, out, lw = mix(PANEL2, BLUE, 0.25), CYAN if is_hov else BLUE, 2 if is_hov else 1
+                elif dst is not None:
+                    fill, out, lw = mix(PANEL, AMBER, 0.18), CYAN if is_hov else AMBER, 2 if is_hov else 1
+                elif key in chord_srcs:
+                    fill, out, lw = mix(PANEL, BLUE, 0.14), CYAN if is_hov else LINE2, 2 if is_hov else 1
+                else:
+                    base_out = SYM_ACCENT.get(key, LINE2)
+                    fill = mix(PANEL2, CYAN, 0.12) if is_hov else PANEL
+                    out = CYAN if is_hov else mix(LINE2, base_out, 0.45)
+                    lw = 2 if is_hov else 1
+                cv.itemconfigure(box, fill=fill, outline=out, width=lw)
+                cv.itemconfigure(t_src, fill=TEXT if is_down or is_sel else SYM_ACCENT.get(key, TEXT))
+                if dst is not None:
+                    lbl = target_label(dst, tr)
+                    if len(lbl) > 8:
+                        lbl = lbl[:7] + '…'
+                    col_d = MAG if dst == NONE_TARGET else (CYAN if is_special else AMBER)
+                    cv.itemconfigure(t_dst, text='→ ' + lbl, fill=col_d)
+                elif key in chord_srcs:
+                    cv.itemconfigure(t_dst, text=tr('+组合'), fill=CYAN)
+                else:
+                    cv.itemconfigure(t_dst, text=tr('原键'), fill=DIM if is_sel else FAINT)
+
+        cv.bind('<Configure>', draw_pad_diagram)
+
+        # Clean 3-tab target binding workbench
+        ed = Panel(f, '按键目标配置', 'TARGET WORKBENCH', accent=AMBER); ed.pack(fill='x', pady=(0, px(10)))
+        hdr = tk.Frame(ed.body, bg=PANEL); hdr.pack(fill='x', pady=(0, px(8)))
+        sel_lb = tk.Label(hdr, text='', bg=PANEL, fg=TEXT, font=(ZH, 11, 'bold')); sel_lb.pack(side='left')
+        cur_lb = tk.Label(hdr, text='', bg=PANEL, fg=AMBER, font=(ZH, 11, 'bold')); cur_lb.pack(side='left', padx=(px(10), 0))
+
+        def set_target(target):
+            stop_record()
+            save_button_map(ButtonMap(cfg.get('button_map')).set(map_state['selected'], target))
+
+        NeonButton(hdr, '禁用此键', lambda: set_target(NONE_TARGET), w=92, h=30, size=9, color=MAG).pack(side='right')
+        NeonButton(hdr, '还原此键默认', lambda: set_target(map_state['selected']), w=116, h=30, size=9, color=CYAN).pack(side='right', padx=(0, px(8)))
+
+        TAB_MODES = ('手柄按键', '键盘 / 鼠标', '组合键 / 宏')
+        tab_var = tk.StringVar(value='手柄按键')
+        tab_bar = tk.Frame(ed.body, bg=PANEL); tab_bar.pack(fill='x', pady=(0, px(8)))
+        Segmented(tab_bar, tab_var, TAB_MODES, cell=132, color=AMBER).pack(side='left')
+        tab_host = tk.Frame(ed.body, bg=PANEL); tab_host.pack(fill='x')
+        tab_frames = {t: tk.Frame(tab_host, bg=PANEL) for t in TAB_MODES}
+
+        # -- Tab 1: Grouped virtual gamepad buttons
+        f_pad = tab_frames['手柄按键']
+        PAD_GROUPS = (
+            ('动作键', ('square', 'cross', 'circle', 'triangle')),
+            ('肩键与扳机', ('L1', 'R1', 'L2', 'R2')),
+            ('方向键', ('up', 'down', 'left', 'right')),
+            ('功能与摇杆', ('L3', 'R3', 'create', 'options', 'touchpad')),
+        )
+        pad_btns = {}
+        for gname, gkeys in PAD_GROUPS:
+            row = tk.Frame(f_pad, bg=PANEL); row.pack(fill='x', pady=px(3))
+            tk.Label(row, text=gname, width=10, bg=PANEL, fg=DIM, font=(ZH, 9), anchor='w').pack(side='left', padx=(0, px(8)))
+            for tkey in gkeys:
+                b = NeonButton(row, BUTTON_LABELS[tkey], lambda k=tkey: set_target(k), w=86, h=30, size=9, color=CYAN)
+                b.pack(side='left', padx=(0, px(6)))
+                pad_btns[tkey] = b
+
+        # -- Tab 2: Keyboard & mouse binding with one-key recording
+        f_km = tab_frames['键盘 / 鼠标']
+        rec_row = tk.Frame(f_km, bg=PANEL); rec_row.pack(fill='x', pady=(px(2), px(6)))
+
+        def on_rec_key(event):
+            if not map_state['recording']:
+                return
+            t = keysym_to_target(getattr(event, 'keysym', ''))
+            mode_rec = map_state.get('rec_mode', 'single')
+            stop_record()
+            if not t:
+                msgs.put('暂不支持该按键，请改用字母/数字/功能键或下方常用键。')
+                return 'break'
+            if mode_rec == 'combo':
+                add_combo_part(t)
+            else:
+                set_target(t)
+            return 'break'
+
+        def toggle_record(mode_rec='single'):
+            if map_state['recording']:
+                stop_record()
+                return
+            map_state['rec_mode'] = mode_rec
+            map_state['recording'] = True
+            if map_state.get('rec_btn') is not None:
+                map_state['rec_btn'].config_look(text='请按键盘任意键…（点此取消）', color=AMBER, filled=True)
+            root.bind_all('<KeyPress>', on_rec_key)
+
+        rec_btn = NeonButton(rec_row, '按键盘录制任意键', lambda: toggle_record('single'), w=178, h=32, size=9, color=AMBER)
+        rec_btn.pack(side='left')
+        map_state['rec_btn'] = rec_btn
+        tk.Label(rec_row, text='普通 / 虚拟手柄模式均支持键鼠输出，停止或切配置时自动松开按键防卡键',
+                 bg=PANEL, fg=FAINT, font=(ZH, 9)).pack(side='left', padx=(px(10), 0))
+
+        KM_GROUPS = (
+            ('常用控制', ('key:SPACE', 'key:SHIFT', 'key:CTRL', 'key:ALT', 'key:ESC', 'key:TAB', 'key:ENTER', 'key:BACKSPACE')),
+            ('游戏字母', ('key:E', 'key:F', 'key:Q', 'key:R', 'key:G', 'key:M', 'key:V', 'key:C')),
+            ('鼠标与方向', ('mouse:left', 'mouse:right', 'mouse:middle', 'mouse:x1', 'mouse:x2', 'key:UP', 'key:DOWN', 'key:LEFT', 'key:RIGHT')),
+        )
+        km_btns = {}
+        for gname, gkeys in KM_GROUPS:
+            row = tk.Frame(f_km, bg=PANEL); row.pack(fill='x', pady=px(3))
+            tk.Label(row, text=gname, width=10, bg=PANEL, fg=DIM, font=(ZH, 9), anchor='w').pack(side='left', padx=(0, px(8)))
+            for tkey in gkeys:
+                b = NeonButton(row, target_label(tkey), lambda k=tkey: set_target(k), w=80, h=28, size=9, color=BLUE)
+                b.pack(side='left', padx=(0, px(5)))
+                km_btns[tkey] = b
+
+        # -- Tab 3: Simultaneous Combo + Sequential / Turbo Macro Builder
+        f_cm = tab_frames['组合键 / 宏']
+        cm_sub = tk.StringVar(value='同时组合键')
+        sub_bar = tk.Frame(f_cm, bg=PANEL); sub_bar.pack(fill='x', pady=(0, px(6)))
+        Segmented(sub_bar, cm_sub, ('同时组合键', '顺序连招宏'), cell=120, color=CYAN).pack(side='left')
+        cm_host = tk.Frame(f_cm, bg=PANEL); cm_host.pack(fill='x')
+        f_combo = tk.Frame(cm_host, bg=PANEL)
+        f_macro = tk.Frame(cm_host, bg=PANEL)
+
+        # Sub-panel A: Simultaneous combo (2..6 outputs pressed together)
+        combo_parts = []
+        combo_preview = tk.StringVar(value='尚未选择（至少 2 个按键）')
+
+        def refresh_combo_preview():
+            combo_preview.set(' + '.join(target_label(p, tr) for p in combo_parts) if combo_parts else tr('尚未选择（至少 2 个按键）'))
+            for pk, pb in combo_pick_btns.items():
+                sel_c = pk in combo_parts
+                pb.config_look(color=CYAN if sel_c else BLUE, filled=sel_c)
+
+        def add_combo_part(part):
+            if part in combo_parts:
+                combo_parts.remove(part)
+            elif len(combo_parts) < 6:
+                combo_parts.append(part)
+            refresh_combo_preview()
+
+        def apply_combo():
+            tgt = make_combo_target(combo_parts)
+            if not tgt:
+                msgs.put('请至少选择 2 个按键组成同时组合键。')
+                return
+            set_target(tgt)
+
+        crow1 = tk.Frame(f_combo, bg=PANEL); crow1.pack(fill='x', pady=(0, px(6)))
+        tk.Label(crow1, text='已选组合：', bg=PANEL, fg=DIM, font=(ZH, 9)).pack(side='left')
+        tk.Label(crow1, textvariable=combo_preview, bg=PANEL, fg=CYAN, font=(ZH, 10, 'bold')).pack(side='left', padx=(px(4), px(12)))
+        NeonButton(crow1, '应用组合键', apply_combo, w=116, h=30, size=9, color=CYAN, filled=True).pack(side='right')
+        NeonButton(crow1, '清空', lambda: (combo_parts.clear(), refresh_combo_preview()), w=70, h=30, size=9, color=MAG).pack(side='right', padx=(0, px(6)))
+        NeonButton(crow1, '按键盘加入', lambda: toggle_record('combo'), w=112, h=30, size=9, color=AMBER).pack(side='right', padx=(0, px(6)))
+
+        combo_pick_btns = {}
+        COMBO_CANDS = TARGET_BUTTONS + ('key:CTRL', 'key:SHIFT', 'key:ALT', 'key:SPACE', 'key:TAB', 'mouse:left', 'mouse:right')
+        cgrid = tk.Frame(f_combo, bg=PANEL); cgrid.pack(fill='x', pady=(0, px(6)))
+        for idx, pk in enumerate(COMBO_CANDS):
+            r_i, c_i = divmod(idx, 12)
+            cgrid.columnconfigure(c_i, weight=1, uniform='cbk')
+            b = NeonButton(cgrid, target_label(pk), lambda p=pk: add_combo_part(p), w=64, h=26, size=8, color=BLUE)
+            b.grid(row=r_i, column=c_i, sticky='ew', padx=px(2), pady=px(2))
+            combo_pick_btns[pk] = b
+
+        cpre = tk.Frame(f_combo, bg=PANEL); cpre.pack(fill='x')
+        tk.Label(cpre, text='常用预设：', bg=PANEL, fg=DIM, font=(ZH, 9)).pack(side='left', padx=(0, px(6)))
+        for pname, plist in (('R1+△', ['R1', 'triangle']), ('L1+R1', ['L1', 'R1']),
+                             ('Ctrl+C', ['key:CTRL', 'key:C']), ('Alt+Tab', ['key:ALT', 'key:TAB'])):
+            def use_pre(ps=plist):
+                combo_parts[:] = ps
+                refresh_combo_preview()
+            NeonButton(cpre, pname, use_pre, w=78, h=26, size=8, color=LINE2).pack(side='left', padx=(0, px(6)))
+
+        # Sub-panel B: Sequential combo / turbo macro builder
+        macro_steps = []
+        macro_repeat = tk.BooleanVar(value=False)
+        macro_name = tk.StringVar(value='')
+
+        mtop = tk.Frame(f_macro, bg=PANEL); mtop.pack(fill='x', pady=(0, px(6)))
+        tk.Label(mtop, text='宏名称', bg=PANEL, fg=DIM, font=(ZH, 9)).pack(side='left')
+        tk.Entry(mtop, textvariable=macro_name, width=14, bg=PANEL2, fg=CYAN, insertbackground=CYAN,
+                 relief='flat', font=(ZH, 9)).pack(side='left', padx=(px(6), px(12)), ipady=px(3))
+        Toggle(mtop, '按住时循环/连发', macro_repeat, '', color=CYAN).pack(side='left')
+
+        def set_turbo():
+            cur_s = map_state['selected']
+            base_k = cur_s if cur_s in TARGET_BUTTONS else 'cross'
+            macro_steps[:] = [{'keys': [base_k], 'hold_ms': 40, 'wait_ms': 40}]
+            macro_repeat.set(True)
+            macro_name.set(tr(BUTTON_LABELS[base_k]) + tr('连发'))
+            refresh_macro_list()
+
+        def apply_macro():
+            spec = normalize_macro({'type': 'macro', 'name': macro_name.get().strip(),
+                                    'repeat': bool(macro_repeat.get()), 'steps': macro_steps})
+            if not spec:
+                msgs.put('请先添加至少 1 个宏步骤。')
+                return
+            set_target(spec)
+
+        NeonButton(mtop, '应用连招宏', apply_macro, w=112, h=30, size=9, color=CYAN, filled=True).pack(side='right')
+        NeonButton(mtop, '清空步骤', lambda: (macro_steps.clear(), refresh_macro_list()), w=82, h=30, size=9, color=MAG).pack(side='right', padx=(0, px(6)))
+        NeonButton(mtop, '设为连发(Turbo)', set_turbo, w=122, h=30, size=9, color=AMBER).pack(side='right', padx=(0, px(6)))
+
+        steps_box = tk.Frame(f_macro, bg=PANEL2, highlightthickness=1, highlightbackground=LINE)
+        steps_box.pack(fill='x', pady=(0, px(6)))
+
+        def refresh_macro_list():
+            for child in steps_box.winfo_children():
+                child.destroy()
+            if not macro_steps:
+                tk.Label(steps_box, text='暂无步骤：请在下方选择按键并点「+ 添加步骤」，或点右上角「设为连发」。',
+                         bg=PANEL2, fg=FAINT, font=(ZH, 9), anchor='w').pack(fill='x', padx=px(10), pady=px(8))
+                return
+            for i, st in enumerate(macro_steps):
+                srow = tk.Frame(steps_box, bg=PANEL2); srow.pack(fill='x', padx=px(8), pady=px(2))
+                ktxt = '+'.join(target_label(k, tr) for k in st['keys'])
+                tk.Label(srow, text=f"{i + 1}. {ktxt}   ({tr('按住')} {st['hold_ms']} ms · {tr('间隔')} {st['wait_ms']} ms)",
+                         bg=PANEL2, fg=TEXT, font=(ZH, 9), anchor='w').pack(side='left')
+                NeonButton(srow, '删', lambda idx=i: (macro_steps.pop(idx), refresh_macro_list()), w=40, h=22, size=8, color=MAG, bg=PANEL2).pack(side='right')
+
+        STEP_OPTS = {target_label(k, tr): k for k in (
+            *TARGET_BUTTONS, 'key:SPACE', 'key:E', 'key:F', 'key:Q', 'key:R', 'key:SHIFT', 'key:CTRL', 'mouse:left', 'mouse:right'
+        )}
+        step_pick = tk.StringVar(value=next(iter(STEP_OPTS)))
+        step_hold = tk.StringVar(value='50')
+        step_wait = tk.StringVar(value='60')
+        madd = tk.Frame(f_macro, bg=PANEL); madd.pack(fill='x')
+        tk.Label(madd, text='动作按键', bg=PANEL, fg=DIM, font=(ZH, 9)).pack(side='left', padx=(0, px(4)))
+        spm = tk.OptionMenu(madd, step_pick, *STEP_OPTS); spm.configure(width=9); style_menu(spm); spm.pack(side='left', padx=(0, px(8)))
+        tk.Label(madd, text='按住ms', bg=PANEL, fg=DIM, font=(ZH, 9)).pack(side='left')
+        tk.Entry(madd, textvariable=step_hold, width=5, bg=PANEL2, fg=CYAN, insertbackground=CYAN, relief='flat', font=(NUM, 9)).pack(side='left', padx=(px(4), px(8)), ipady=px(2))
+        tk.Label(madd, text='间隔ms', bg=PANEL, fg=DIM, font=(ZH, 9)).pack(side='left')
+        tk.Entry(madd, textvariable=step_wait, width=5, bg=PANEL2, fg=CYAN, insertbackground=CYAN, relief='flat', font=(NUM, 9)).pack(side='left', padx=(px(4), px(10)), ipady=px(2))
+
+        def add_macro_step(use_combo=False):
+            if len(macro_steps) >= 16:
+                msgs.put('单个连招宏最多 16 步。')
+                return
+            if use_combo:
+                if not combo_parts:
+                    msgs.put('当前组合键预览为空，请先在「同时组合键」勾选按键。')
+                    return
+                keys = list(combo_parts)
+            else:
+                k = STEP_OPTS.get(step_pick.get())
+                if not k:
+                    return
+                keys = [k]
+            try:
+                h_ms = max(15, min(3000, int(step_hold.get())))
+            except ValueError:
+                h_ms = 50
+            try:
+                w_ms = max(0, min(5000, int(step_wait.get())))
+            except ValueError:
+                w_ms = 60
+            macro_steps.append({'keys': keys, 'hold_ms': h_ms, 'wait_ms': w_ms})
+            refresh_macro_list()
+
+        NeonButton(madd, '+ 添加步骤', lambda: add_macro_step(False), w=104, h=28, size=9, color=CYAN).pack(side='left', padx=(0, px(6)))
+        NeonButton(madd, '+ 添加已选组合', lambda: add_macro_step(True), w=120, h=28, size=8, color=BLUE).pack(side='left')
+
+        def show_cm_sub(*_a):
+            f_combo.pack_forget(); f_macro.pack_forget()
+            (f_combo if cm_sub.get() == '同时组合键' else f_macro).pack(fill='x')
+        cm_sub.trace_add('write', show_cm_sub)
+        show_cm_sub()
+
+        def show_tab(*_a):
+            for fr_ in tab_frames.values():
+                fr_.pack_forget()
+            tab_frames[tab_var.get()].pack(fill='x')
+        tab_var.trace_add('write', show_tab)
+        show_tab()
+
+        # Dual-button chord trigger panel (A + B -> Target)
+        ch_pnl = Panel(f, '双键组合触发（同时按住 A + B 触发）', 'CHORD TRIGGERS', accent=BLUE)
+        ch_pnl.pack(fill='x', pady=(0, px(10)))
+        ch_row = tk.Frame(ch_pnl.body, bg=PANEL); ch_row.pack(fill='x', pady=(0, px(6)))
+        ch_a = tk.StringVar(value=BUTTON_LABELS['L1'])
+        ch_b = tk.StringVar(value=BUTTON_LABELS['circle'])
+        CHORD_TARGETS = {
+            target_label(k, tr): k for k in (
+                *TARGET_BUTTONS, 'key:F12', 'key:SPACE', 'key:E', 'key:M', 'key:ESC', 'mouse:left', 'mouse:right', NONE_TARGET
+            )
+        }
+        ch_t = tk.StringVar(value=target_label('key:F12', tr))
+        pa_m = tk.OptionMenu(ch_row, ch_a, *key_by_disp); pa_m.configure(width=6); style_menu(pa_m); pa_m.pack(side='left')
+        tk.Label(ch_row, text='+', bg=PANEL, fg=CYAN, font=(NUM, 11, 'bold')).pack(side='left', padx=px(4))
+        pb_m = tk.OptionMenu(ch_row, ch_b, *key_by_disp); pb_m.configure(width=6); style_menu(pb_m); pb_m.pack(side='left')
+        tk.Label(ch_row, text='→', bg=PANEL, fg=AMBER, font=(NUM, 11, 'bold')).pack(side='left', padx=px(6))
+        pt_m = tk.OptionMenu(ch_row, ch_t, *CHORD_TARGETS); pt_m.configure(width=10); style_menu(pt_m, AMBER); pt_m.pack(side='left', padx=(0, px(8)))
+
+        def add_chord(use_work=False):
+            a, b = key_by_disp.get(ch_a.get()), key_by_disp.get(ch_b.get())
+            csrc = make_chord_source(a, b)
+            if not csrc:
+                msgs.put('请选择两个不同的实体按键作为组合触发。')
+                return
+            if use_work:
+                tgt = make_combo_target(combo_parts) or normalize_macro({'type': 'macro', 'name': macro_name.get().strip(), 'repeat': bool(macro_repeat.get()), 'steps': macro_steps})
+                if not tgt:
+                    msgs.put('当前「组合键 / 宏」编辑区为空，已改用下拉选中的目标。')
+                    tgt = CHORD_TARGETS.get(ch_t.get())
+            else:
+                tgt = CHORD_TARGETS.get(ch_t.get())
+            if tgt:
+                save_button_map(ButtonMap(cfg.get('button_map')).set(csrc, tgt))
+
+        NeonButton(ch_row, '添加组合触发', lambda: add_chord(False), w=116, h=30, size=9, color=CYAN).pack(side='left', padx=(0, px(6)))
+        NeonButton(ch_row, '用当前组合/宏触发', lambda: add_chord(True), w=146, h=30, size=8, color=BLUE).pack(side='left')
+
+        chord_list = tk.Frame(ch_pnl.body, bg=PANEL); chord_list.pack(fill='x')
+
+        def refresh_chords():
+            for child in chord_list.winfo_children():
+                child.destroy()
+            chords = ButtonMap(cfg.get('button_map')).chord_bindings
+            if not chords:
+                tk.Label(chord_list, text='暂无双键组合触发规则；同时按下两个触发键时将屏蔽原键并触发指定动作。',
+                         bg=PANEL, fg=FAINT, font=(ZH, 9), anchor='w').pack(fill='x')
+                return
+            for csrc, ctgt in chords.items():
+                r_c = tk.Frame(chord_list, bg=PANEL2, highlightthickness=1, highlightbackground=LINE)
+                r_c.pack(fill='x', pady=px(2))
+                tk.Label(r_c, text=f'{source_label(csrc, tr)}   →   {target_label(ctgt, tr)}',
+                         bg=PANEL2, fg=CYAN, font=(ZH, 9, 'bold'), anchor='w').pack(side='left', padx=px(10), pady=px(5))
+                NeonButton(r_c, '删除', lambda s=csrc: save_button_map(ButtonMap(cfg.get('button_map')).remove(s)),
+                           w=60, h=24, size=8, color=MAG, bg=PANEL2).pack(side='right', padx=px(6), pady=px(3))
+
+        # Compact overview grid of all 18 physical controls
+        all_pnl = Panel(f, '全部按键当前映射一览（点击选中编辑）', 'ALL CONTROLS', accent=BLUE)
+        all_pnl.pack(fill='x', pady=(0, px(10)))
+        all_grid = tk.Frame(all_pnl.body, bg=PANEL); all_grid.pack(fill='x')
+        row_labels = {}
+        for idx, src in enumerate(BUTTON_LABELS):
+            r_i, c_i = divmod(idx, 3)
+            all_grid.columnconfigure(c_i, weight=1, uniform='allm')
+            cell = tk.Frame(all_grid, bg=PANEL2, highlightthickness=1, highlightbackground=LINE, cursor='hand2')
+            cell.grid(row=r_i, column=c_i, sticky='ew', padx=px(3), pady=px(3))
+            slb = tk.Label(cell, text=BUTTON_LABELS[src], bg=PANEL2, fg=TEXT, font=(ZH, 9, 'bold'), anchor='w')
+            slb.pack(side='left', padx=(px(8), px(4)), pady=px(5))
+            dlb = tk.Label(cell, text='', bg=PANEL2, fg=DIM, font=(ZH, 9), anchor='e')
+            dlb.pack(side='right', padx=(px(4), px(8)), pady=px(5))
+            for w_ in (cell, slb, dlb):
+                w_.bind('<Button-1>', lambda _e, k=src: select_source(k))
+            row_labels[src] = (cell, slb, dlb)
+
+        def sync_editor_to_key(sel):
+            dst = ButtonMap(cfg.get('button_map')).single_bindings.get(sel)
+            if dst is None:
+                return
+            if is_key_target(dst):
+                tab_var.set('键盘 / 鼠标')
+            elif is_combo_target(dst):
+                tab_var.set('组合键 / 宏')
+                cm_sub.set('同时组合键')
+                combo_parts[:] = parse_combo_target(dst)
+                refresh_combo_preview()
+            elif is_macro_target(dst):
+                tab_var.set('组合键 / 宏')
+                cm_sub.set('顺序连招宏')
+                macro_steps[:] = [dict(s, keys=list(s['keys'])) for s in dst['steps']]
+                macro_repeat.set(dst['repeat'])
+                macro_name.set(dst['name'])
+                refresh_macro_list()
+            elif dst in TARGET_BUTTONS:
+                tab_var.set('手柄按键')
+
+        def refresh_mapping_ui():
+            sel = map_state['selected']
+            bm = ButtonMap(cfg.get('button_map'))
+            bindings = bm.single_bindings
+            effective = bindings.get(sel, sel)
+            sel_lb.configure(text=tr('当前选中实体键：') + tr(BUTTON_LABELS[sel]))
+            cur_lb.configure(text='→  ' + target_label(effective, tr) + ('' if sel in bindings else f'（{tr("原键")}）'),
+                             fg=MAG if effective == NONE_TARGET else (CYAN if (is_combo_target(effective) or is_macro_target(effective)) else (AMBER if sel in bindings else GREEN)))
+            for tkey, btn in pad_btns.items():
+                is_cur = (effective == tkey)
+                is_self = (tkey == sel and not is_cur)
+                btn.config_look(color=GREEN if is_cur else (BLUE if is_self else CYAN), filled=is_cur)
+            for tkey, btn in km_btns.items():
+                is_cur = (effective == tkey)
+                btn.config_look(color=AMBER if is_cur else BLUE, filled=is_cur)
+            refresh_combo_preview()
+            refresh_macro_list()
+            refresh_chords()
+            for src, (cell, slb, dlb) in row_labels.items():
+                dst = bindings.get(src)
+                is_cur = (src == sel)
+                is_sp = dst is not None and (is_combo_target(dst) or is_macro_target(dst))
+                cell.configure(highlightbackground=CYAN if is_cur else (BLUE if is_sp else (AMBER if dst else LINE)))
+                slb.configure(fg=CYAN if is_cur else TEXT)
+                lbl = ('→ ' + target_label(dst, tr)) if dst else tr('原键')
+                if len(lbl) > 16:
+                    lbl = lbl[:15] + '…'
+                dlb.configure(text=lbl, fg=MAG if dst == NONE_TARGET else (CYAN if is_sp else (AMBER if dst else DIM)))
+            update_diagram_states()
+
+        map_state['stop_record'] = stop_record
+        map_state['sync_editor'] = sync_editor_to_key
+        map_state['refresh_ui'] = refresh_mapping_ui
+        draw_pad_diagram()
+        sync_editor_to_key(map_state['selected'])
+        refresh_mapping_ui()
+
+    build_mapping_page(mapping_page)
+    show_mapping()
 
     # ---- the library grid
     games_on = {'ww': False, 'pbz': False}
@@ -2307,7 +2860,12 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
             fg = root.state() != 'iconic'               # minimised: nothing to draw
         except Exception:
             fg = True
-        if cur['p'] == '总览' and fg:
+        if cur['p'] == '按键映射' and fg:
+            pressed = tuple(s.get('pressed_buttons') or ()) if run else ()
+            if pressed != map_state['pressed']:
+                map_state['pressed'] = pressed
+                map_state['refresh_ui']()
+        elif cur['p'] == '总览' and fg:
             fast_part(run, s, reschedule=False)
             rum = s.get('rumble', (0.0, 0.0))
             lvl_lb.configure(text=f"OUT {s.get('level', 0.0):4.2f}   NATIVE {max(rum):4.2f}" if run else 'STANDBY')
