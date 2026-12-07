@@ -38,3 +38,12 @@ python -m venv .venv
 
 主程序 MIT（见 `LICENSE`）。虚拟手柄宿主 `viiper_host/` 为 GPL-3.0，作为独立进程运行、只通过本机套接字通信；第三方组件许可见 `licenses/`。本项目与 Sony、库洛游戏、S-GAME 均无关联。
 
+## 赞助支持
+
+本项目完全免费开源，利用业余时间持续维护与适配新游戏。如果这个工具帮到了你、让你的 PS5 手柄在 PC 上更好用，欢迎请作者喝杯咖啡 / 投喂一点 token 回血，感谢每一位大佬的支持！
+
+<div align="center">
+  <img src="docs/donate.png" width="260" alt="微信赞赏码（轻言）" />
+  <p><sub>微信扫码赞赏 · 随心随意，量力而行 ❤️</sub></p>
+</div>
+
