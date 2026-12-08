@@ -1,7 +1,7 @@
 """Cleans up what the game sees from the real controller: stick deadzones, gyro drift, and free remapping.
 
 Supports:
-  - 18 physical DualSense controls + dual-button chord triggers ("A+B")
+  - 18 standard DualSense controls + 4 DualSense Edge controls (Fn L/R, Back L/R) + dual-button chord triggers ("A+B")
   - Target outputs: virtual gamepad button, keyboard/mouse key, simultaneous combo ("combo:..."),
     sequential turbo/combo macro dict, or disabled ("none")
   - Asynchronous Win32 SendInput key/mouse synthesis and non-blocking MacroRunner
@@ -25,14 +25,17 @@ CAL_MIN_SAMPLES = 100
 
 NONE_TARGET = 'none'
 
-# Physical DualSense controls available in the remapper (18 sources; PS stays reserved for OS/screenshot).
+# Physical DualSense + DualSense Edge controls available in the remapper (PS stays reserved for OS/screenshot).
 BUTTON_LABELS = {
     'square': '□', 'cross': '×', 'circle': '○', 'triangle': '△',
     'L1': 'L1', 'R1': 'R1', 'L2': 'L2', 'R2': 'R2', 'L3': 'L3', 'R3': 'R3',
     'up': '↑', 'right': '→', 'down': '↓', 'left': '←',
     'create': 'Create', 'options': 'Options', 'touchpad': '触摸板', 'mute': '静音键',
+    'fn_l': '左Fn', 'fn_r': '右Fn', 'back_l': '左背键', 'back_r': '右背键',
 }
-TARGET_BUTTONS = tuple(k for k in BUTTON_LABELS if k != 'mute')
+EDGE_BUTTONS = ('fn_l', 'fn_r', 'back_l', 'back_r')
+STANDARD_BUTTONS = tuple(k for k in BUTTON_LABELS if k not in EDGE_BUTTONS)
+TARGET_BUTTONS = tuple(k for k in STANDARD_BUTTONS if k != 'mute')
 _DPAD = {'up': 1, 'right': 2, 'down': 4, 'left': 8}
 _HATS = (1, 3, 2, 6, 4, 12, 8, 9, 0)
 _TRIGGERS = {'L2': (5, 4), 'R2': (6, 8)}
@@ -462,7 +465,7 @@ class ButtonMap:
         out[6] = 0
         out[8] = 8
         out[9] = 0
-        out[10] &= ~(0x02 | 0x04) & 0xFF        # keep PS guide bit (0x01) untouched
+        out[10] &= ~(0x02 | 0x04 | 0x10 | 0x20 | 0x40 | 0x80) & 0xFF        # keep PS guide bit (0x01) untouched
         chords, suppressed = self._eval_chords(report, original_dirs)
         dirs = 0
         for source in BUTTON_LABELS:

@@ -1717,6 +1717,108 @@ def test_v2333_speaker_edge_and_manual_gain():
     root.destroy()
 
 
+def test_v2334_dualsense_edge_buttons_and_layout():
+    import pad_input as PI
+    import ps5_haptics_app as app
+    from ds_hid import PID_DUALSENSE, PID_EDGE
+    import ui_scifi
+
+    neutral = bytearray(64)
+    neutral[0], neutral[8] = 1, 8
+    neutral[1:5] = bytes([128] * 4)
+
+    def edge_report(mask10, r8=8, r9=0):
+        b = bytearray(neutral)
+        b[8] = r8
+        b[9] = r9
+        b[10] = mask10
+        return bytes(b)
+
+    # 1) pressed_sources detects all 4 DualSense Edge controls (byte 10 bits 0x10/0x20/0x40/0x80).
+    bm_empty = PI.ButtonMap()
+    assert bm_empty.pressed_sources(edge_report(0x10)) == {'fn_l'}
+    assert bm_empty.pressed_sources(edge_report(0x20)) == {'fn_r'}
+    assert bm_empty.pressed_sources(edge_report(0x40)) == {'back_l'}
+    assert bm_empty.pressed_sources(edge_report(0x80)) == {'back_r'}
+    assert bm_empty.pressed_sources(edge_report(0xF0)) == {'fn_l', 'fn_r', 'back_l', 'back_r'}
+
+    # 2) Edge controls remap to pad button, simultaneous combo, keyboard/mouse, disabled, and preserve PS guide bit (0x01).
+    macro_spec = {'type': 'macro', 'name': 'Edge连招', 'repeat': False,
+                  'steps': [{'keys': ['R1', 'triangle'], 'hold_ms': 30, 'wait_ms': 10}]}
+    bm = PI.ButtonMap({
+        'back_l': 'cross',
+        'back_r': 'combo:L1+circle',
+        'fn_l': 'key:F12',
+        'fn_r': 'none',
+        'back_l+R1': 'mouse:left',
+    })
+    out_bl = bm.apply(edge_report(0x40 | 0x01))     # back_l + PS held
+    assert out_bl[8] & 0x20                          # cross bit set
+    assert out_bl[10] & 0x01                         # PS guide bit preserved
+    assert (out_bl[10] & 0x40) == 0                  # remapped source back_l cleared from byte 10
+
+    out_br = bm.apply(edge_report(0x80))             # back_r -> L1 + circle
+    assert (out_br[9] & 0x01) and (out_br[8] & 0x40)
+    assert (out_br[10] & 0x80) == 0
+
+    out_fnl = bm.apply(edge_report(0x10))            # fn_l -> key:F12
+    assert (out_fnl[10] & 0x10) == 0
+    assert bm.active_key_targets(edge_report(0x10)) == {'key:F12'}
+
+    out_fnr = bm.apply(edge_report(0x20))            # fn_r -> disabled
+    assert (out_fnr[10] & 0x20) == 0
+
+    # Chord back_l+R1 consumes both physical inputs cleanly.
+    out_ch = bm.apply(edge_report(0x40, r9=0x02))
+    assert (out_ch[8] & 0x20) == 0 and (out_ch[9] & 0x02) == 0 and (out_ch[10] & 0x40) == 0
+    assert bm.active_key_targets(edge_report(0x40, r9=0x02)) == {'mouse:left'}
+
+    # Macro on Edge back_r activates cleanly.
+    bm_m = PI.ButtonMap({'back_r': macro_spec})
+    assert list(bm_m.active_macro_triggers(edge_report(0x80))) == ['back_r']
+
+    # 3) Layout resolution: auto-detect follows running PID / idle pad_state, manual overrides cleanly.
+    assert ui_scifi.resolve_pad_layout('自动识别', pad_state='usb', running_pid=None) == 'standard'
+    assert ui_scifi.resolve_pad_layout('自动识别', pad_state='edge', running_pid=None) == 'edge'
+    assert ui_scifi.resolve_pad_layout('自动识别', pad_state='usb', running_pid=PID_EDGE) == 'edge'
+    assert ui_scifi.resolve_pad_layout('自动识别', pad_state='edge', running_pid=PID_DUALSENSE) == 'standard'
+    assert ui_scifi.resolve_pad_layout('PS5 精英', pad_state='usb', running_pid=PID_DUALSENSE) == 'edge'
+    assert ui_scifi.resolve_pad_layout('PS5 标准', pad_state='edge', running_pid=PID_EDGE) == 'standard'
+
+    # 4) UI switches smoothly between 18-control PS5 and 22-control Edge layouts and persists manual selection.
+    saved = []
+    root = ui_scifi.run_ui(
+        dict(app.DEFAULTS, pad_layout='自动识别', button_map={'back_l': 'cross'}),
+        ui_scifi.DemoRunner, lambda c: saved.append(dict(c)), lambda: '', None,
+    )
+    ms = root._hooks['map_state']
+    root._show('按键映射')
+    root.update_idletasks()
+    assert ms['layout'] == 'standard' and len(ms['node_items']) == 18
+
+    root._hooks['pad']['state'] = 'edge'
+    ms['sync_layout']()
+    root.update_idletasks()
+    assert ms['layout'] == 'edge' and len(ms['node_items']) == 22
+
+    # Switch back to standard via manual override & verify persistence callback stores pad_layout.
+    for v_name in ('PS5 标准', 'PS5 精英'):
+        root.children[next(iter(root.children))]  # ensure tk still alive
+    root._hooks['map_state']
+    root._hooks['pad_layout'].set('PS5 标准')
+    root.update()
+    assert ms['layout'] == 'standard' and len(ms['node_items']) == 18
+    root._hooks['pad_layout'].set('PS5 精英')
+    root.update()
+    assert ms['layout'] == 'edge' and len(ms['node_items']) == 22
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and not any(s.get('pad_layout') == 'PS5 精英' for s in saved):
+        root.update()
+        time.sleep(0.02)
+    assert any(s.get('pad_layout') == 'PS5 精英' for s in saved), saved
+    root.destroy()
+
+
 if __name__ == '__main__':
     test_scene_suppression()
     test_proc_loopback_multi_pid_and_stickiness()
@@ -1727,6 +1829,7 @@ if __name__ == '__main__':
     test_v2331_ps_screenshot()
     test_v2332_free_button_mapping_and_key_output()
     test_v2333_speaker_edge_and_manual_gain()
+    test_v2334_dualsense_edge_buttons_and_layout()
     test_button_map()
     test_game_music_gate()
     test_silent_source_releases_audio_triggers()

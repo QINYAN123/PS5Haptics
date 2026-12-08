@@ -38,7 +38,7 @@ DEFAULTS = {'grip_profile': '均衡', 'trigger_profile': '均衡冲击', 'grip_g
             'skip_center': True, 'foreground_exe': '', 'source_hint': '',
             'mode': '原生透传', 'fusion': '叠加', 'trigger_mode': '自动', 'rumble_gain': 1.0, 'speaker_mode': '特殊事件', 'speaker_eq': '原味', 'speaker_volume': 0.8, 'speaker_gain': 1.0, 'haptic_style': '游戏', 'pbz_fx': True, 'ww_fx': True, 'ww_enabled': True,
             'cinema_rumble': 1.0, 'cinema_kick': 1.0, 'cinema_trigger': 1.0, 'music_kick': 1.0, 'music_tick': 1.0, 'music_trigger': 1.0, 'record_native': True, 'event_fx': True,
-            'trigger_press_gate': True, 'ps_screenshot': False, 'ps_screenshot_mode': SHOT_DEFAULT_MODE,
+            'trigger_press_gate': True, 'ps_screenshot': False, 'ps_screenshot_mode': SHOT_DEFAULT_MODE, 'pad_layout': '自动识别',
             **trigger_presets.scene_defaults(), 'user_games': [],
             'ww_vision': True, 'ww_skill_icons': False, 'ww_skill_shadow': False, 'ww_click_gate': True, 'ww_bike_swap': True, 'ww_bike_audio': True, 'game_profiles': True, 'capture': '自动', 'speaker_scene': True, 'pbz_log_dir': ''}
 
@@ -513,6 +513,7 @@ class Runner:
             ch = src['maxInputChannels']; rate = int(src['defaultSampleRate'])
             self.stats['source'] = f"{src['name']}  {ch}声道 {rate}Hz"
             hid = DualSenseHID()                        # open the REAL pad before any virtual one exists
+            self.stats['pad_pid'] = getattr(hid, 'pid', None)
             if getattr(hid, 'pid', None) == PID_EDGE and hasattr(out, 'edge'):
                 out.edge = True
                 if hasattr(out, 'speaker_safety') and not getattr(out.speaker_safety, 'edge', False):

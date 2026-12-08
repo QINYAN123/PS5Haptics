@@ -18,6 +18,8 @@ BUTTONS = {
     'L1': (9, 0x01, 'L', 'shoulder'), 'R1': (9, 0x02, 'R', 'shoulder'), 'create': (9, 0x10, 'L', 'small'), 'options': (9, 0x20, 'R', 'small'),
     'L3': (9, 0x40, 'L', 'shoulder'), 'R3': (9, 0x80, 'R', 'shoulder'),
     'PS': (10, 0x01, 'both', 'small'), 'touchpad': (10, 0x02, 'both', 'face'), 'mute': (10, 0x04, 'both', 'small'),
+    'fn_l': (10, 0x10, 'L', 'small'), 'fn_r': (10, 0x20, 'R', 'small'),
+    'back_l': (10, 0x40, 'L', 'shoulder'), 'back_r': (10, 0x80, 'R', 'shoulder'),
 }
 KINDS = {'face': (150.0, 0.012, 0.75), 'shoulder': (115.0, 0.018, 0.85), 'dpad': (185.0, 0.009, 0.65), 'small': (185.0, 0.007, 0.5),
          'trigger': (130.0, 0.014, 0.6), 'stick': (205.0, 0.006, 0.4)}   # Hz, decay s, level

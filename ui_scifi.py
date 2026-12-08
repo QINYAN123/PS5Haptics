@@ -20,6 +20,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 
 from takeover import FUSION_ALIAS
+from ds_hid import PID_EDGE
 from haptic_dsp import GRIP_PROFILES, TRIGGER_PROFILES, SPEAKER_MODES, SPEAKER_EQS, SPEAKER_MODE_ALIAS, HAPTIC_STYLES
 from ps_screenshot import MODES as SHOT_MODES, DEFAULT_MODE as SHOT_DEFAULT_MODE, open_screenshots_dir
 
@@ -174,6 +175,22 @@ def bind_presets(preset, sv):
         sv[k].trace_add('write', follow)
 
 
+PAD_LAYOUT_MODES = ('自动识别', 'PS5 标准', 'PS5 精英')
+
+
+def resolve_pad_layout(pref, pad_state=None, running_pid=None):
+    """Decide whether the remapping diagram shows 'standard' DualSense or 'edge' DualSense Edge."""
+    if pref == 'PS5 精英':
+        return 'edge'
+    if pref == 'PS5 标准':
+        return 'standard'
+    if running_pid == PID_EDGE:
+        return 'edge'
+    if running_pid is not None:
+        return 'standard'
+    return 'edge' if pad_state == 'edge' else 'standard'
+
+
 def pad_status():
     """How the controller is connected right now: 'usb', 'edge', 'bluetooth' or None."""
     from ds_hid import find_path, is_bluetooth
@@ -182,7 +199,7 @@ def pad_status():
         return None
     if is_bluetooth(path):
         return 'bluetooth'
-    return 'edge' if pid == 0x0DF2 else 'usb'
+    return 'edge' if pid == PID_EDGE else 'usb'
 
 
 def next_step(run, pad, missing):
@@ -696,7 +713,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     msgs = queue.Queue(); runner = {'r': None, 't': None}
     pbz = {'status': None, 'started': None, 'checking': False, 'state': 'checking', 'notice': None}
 
-    from pad_input import (BUTTON_LABELS, TARGET_BUTTONS, NONE_TARGET, MOUSE_TARGETS, ButtonMap,
+    from pad_input import (BUTTON_LABELS, EDGE_BUTTONS, TARGET_BUTTONS, NONE_TARGET, MOUSE_TARGETS, ButtonMap,
                            target_label, source_label, keysym_to_target, parse_combo_target, make_combo_target,
                            is_combo_target, is_macro_target, normalize_macro, make_chord_source, parse_source, is_key_target)
     from voice_gate import suppression_enabled
@@ -711,6 +728,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         'swap_grips': tk.BooleanVar(value=cfg.get('swap_grips', False)), 'volume_comp': tk.BooleanVar(value=cfg.get('volume_comp', False)),
         'ps_screenshot': tk.BooleanVar(value=cfg.get('ps_screenshot', False)),
         'ps_screenshot_mode': tk.StringVar(value=cfg.get('ps_screenshot_mode', SHOT_DEFAULT_MODE) if cfg.get('ps_screenshot_mode') in SHOT_MODES else SHOT_DEFAULT_MODE),
+        'pad_layout': tk.StringVar(value=cfg.get('pad_layout', '自动识别') if cfg.get('pad_layout') in PAD_LAYOUT_MODES else '自动识别'),
         'grip_gain': tk.DoubleVar(value=cfg['grip_gain'] * 100), 'trigger_gain': tk.DoubleVar(value=cfg['trigger_gain'] * 100),
         'skip_center': tk.BooleanVar(value=cfg['skip_center']), 'foreground_exe': tk.StringVar(value=cfg['foreground_exe']),
         'mode': tk.StringVar(value=cfg['mode']), 'fusion': tk.StringVar(value=FUSION_ALIAS.get(cfg['fusion'], cfg['fusion'])),
@@ -1088,6 +1106,8 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         for n, f in pages.items():
             f.pack_forget()
         pages[name].pack(fill='both', expand=True); draw_side()
+        if name == '按键映射' and 'sync_layout' in map_state:
+            map_state['sync_layout']()
     side.bind('<Button-1>', lambda e: show(NAV[e.y // px(62)][0]) if e.y < len(NAV) * px(62) else None)
     root._show = show                       # page switch hook (screenshots / scripted demos)
     root._start = start; root._switch_scene = switch_scene
@@ -1449,7 +1469,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
 
     map_summary = tk.StringVar()
     map_keys = {label: key for key, label in BUTTON_LABELS.items()}
-    map_state = {'selected': 'R1', 'recording': False, 'pressed': (), 'refresh_ui': lambda: None}
+    map_state = {'selected': 'R1', 'recording': False, 'pressed': (), 'layout': 'standard', 'refresh_ui': lambda: None}
 
     def show_mapping():
         mapping = ButtonMap(cfg.get('button_map')).bindings
@@ -1781,7 +1801,8 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         scene_settings(sc)
     show_scene_settings()
     root._hooks.update(set_advanced=set_advanced, show_error=show_error, hide_error=hide_error, scene_sw=scene_sw, side=side, nav_h=px(62),
-                       errbar=errbar, nextbar=lambda: nextbar, frames=scene_frames, adv=adv_state, pad=pad, bigbtn=bigbtn, stop=stop, running=running)
+                       errbar=errbar, nextbar=lambda: nextbar, frames=scene_frames, adv=adv_state, pad=pad, bigbtn=bigbtn, stop=stop, running=running,
+                       pad_layout=V['pad_layout'])
 
     def scene_changed(*_a):
         show_scene_settings()
@@ -1835,14 +1856,24 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         NeonButton(qrow, 'L1/R1 ↔ L2/R2', preset_shoulders, w=128, h=30, size=9, color=BLUE).pack(side='left', padx=(0, px(6)))
         NeonButton(qrow, '恢复全部默认', lambda: save_button_map({}), w=118, h=30, size=9, color=MAG).pack(side='right')
 
-        # Interactive stylized DualSense layout diagram
-        pad_pnl = Panel(f, 'PS5 手柄键位示意图（点击任意按键配置）', 'DUALSENSE LAYOUT', accent=CYAN)
+        # Interactive stylized DualSense / DualSense Edge layout diagram with auto/manual switching
+        pad_pnl = Panel(f, 'PS5 手柄键位示意图（点击任意按键配置）', 'DUALSENSE / EDGE LAYOUT', accent=CYAN)
         pad_pnl.pack(fill='x', pady=(0, px(8)))
+        mode_bar = tk.Frame(pad_pnl.body, bg=PANEL); mode_bar.pack(fill='x', pady=(0, px(6)))
+        tk.Label(mode_bar, text='手柄型号', bg=PANEL, fg=DIM, font=(ZH, 9)).pack(side='left', padx=(0, px(8)))
+        Segmented(mode_bar, V['pad_layout'], PAD_LAYOUT_MODES, cell=102, h=30, color=CYAN).pack(side='left')
+        layout_status = tk.Label(mode_bar, text='', bg=PANEL, fg=CYAN, font=(ZH, 9, 'bold'))
+        layout_status.pack(side='right')
         cv = tk.Canvas(pad_pnl.body, width=px(860), height=px(276), bg=mix(BG, PANEL, 0.5),
                        highlightthickness=1, highlightbackground=LINE2)
         cv.pack(fill='x', pady=(0, px(2)))
+        edge_tip = tk.Label(
+            pad_pnl.body,
+            text='提示：使用 Edge 背键 / Fn 拓展键自由映射时，建议按住 Fn + △ 切回手柄默认配置，避免与手柄内置硬件映射重复触发。',
+            bg=PANEL, fg=AMBER, font=(ZH, 8), anchor='w', justify='left', wraplength=px(880),
+        )
 
-        LAYOUT = {
+        LAYOUT_STD = {
             'L2': (172, 22, 82, 26), 'L1': (172, 54, 82, 26),
             'R2': (688, 22, 82, 26), 'R1': (688, 54, 82, 26),
             'create': (302, 88, 60, 26), 'touchpad': (430, 108, 156, 58), 'options': (558, 88, 60, 26),
@@ -1850,9 +1881,29 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
             'triangle': (654, 108, 52, 26), 'cross': (654, 174, 52, 26), 'square': (596, 141, 52, 26), 'circle': (712, 141, 52, 26),
             'L3': (314, 208, 92, 34), 'R3': (546, 208, 92, 34), 'mute': (430, 214, 92, 30),
         }
-        SYM_ACCENT = {'triangle': GREEN, 'circle': '#ff5c8d', 'cross': '#4ea8ff', 'square': '#c47cff'}
+        LAYOUT_EDGE = {
+            'L2': (172, 20, 82, 24), 'L1': (172, 50, 82, 24),
+            'R2': (688, 20, 82, 24), 'R1': (688, 50, 82, 24),
+            'create': (302, 82, 60, 24), 'touchpad': (430, 102, 156, 52), 'options': (558, 82, 60, 24),
+            'up': (206, 100, 52, 24), 'down': (206, 162, 52, 24), 'left': (148, 131, 52, 24), 'right': (264, 131, 52, 24),
+            'triangle': (654, 100, 52, 24), 'cross': (654, 162, 52, 24), 'square': (596, 131, 52, 24), 'circle': (712, 131, 52, 24),
+            'L3': (314, 192, 90, 32), 'R3': (546, 192, 90, 32), 'mute': (430, 202, 88, 26),
+            'fn_l': (314, 234, 84, 26), 'fn_r': (546, 234, 84, 26),
+            'back_l': (194, 278, 128, 30), 'back_r': (666, 278, 128, 30),
+        }
+        SYM_ACCENT = {
+            'triangle': GREEN, 'circle': '#ff5c8d', 'cross': '#4ea8ff', 'square': '#c47cff',
+            'fn_l': AMBER, 'fn_r': AMBER, 'back_l': BLUE, 'back_r': BLUE,
+        }
         node_items = {}
         hover_key = {'k': None}
+
+        def active_layout():
+            return resolve_pad_layout(
+                V['pad_layout'].get(),
+                pad.get('state'),
+                (runner['r'].stats.get('pad_pid') if (running() and runner['r']) else None),
+            )
 
         def stop_record():
             if map_state['recording']:
@@ -1874,37 +1925,59 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         def draw_pad_diagram(e=None):
             cv.delete('all')
             node_items.clear()
+            is_edge = map_state['layout'] == 'edge'
+            layout_dict = LAYOUT_EDGE if is_edge else LAYOUT_STD
+            base_h = 324 if is_edge else 276
             w = max(px(640), cv.winfo_width())
-            H = px(276)
+            H = px(base_h)
             sx = w / 860.0
-            sy = H / 276.0
+            sy = H / float(base_h)
             # Subtle cyber grid lines
-            for gy in (70, 138, 206):
+            for gy in ((64, 130, 198, 256) if is_edge else (70, 138, 206)):
                 cv.create_line(px(14), gy * sy, w - px(14), gy * sy, fill=mix(BG, LINE, 0.45), dash=(2, 6))
             cv.create_line(430 * sx, px(10), 430 * sx, H - px(22), fill=mix(BG, LINE, 0.35), dash=(2, 6))
             # Outer chassis body shell
-            shell = [
-                (132, 74), (264, 68), (344, 64), (516, 64), (596, 68), (728, 74),
-                (776, 124), (796, 224), (756, 252), (694, 244), (626, 202),
-                (574, 202), (496, 208), (364, 208), (286, 202), (234, 202),
-                (166, 244), (104, 252), (64, 224), (84, 124),
-            ]
+            shell = (
+                [(132, 68), (264, 62), (344, 58), (516, 58), (596, 62), (728, 68),
+                 (776, 118), (796, 214), (754, 240), (694, 232), (626, 190),
+                 (574, 190), (496, 198), (364, 198), (286, 190), (234, 190),
+                 (166, 232), (106, 240), (64, 214), (84, 118)]
+                if is_edge else
+                [(132, 74), (264, 68), (344, 64), (516, 64), (596, 68), (728, 74),
+                 (776, 124), (796, 224), (756, 252), (694, 244), (626, 202),
+                 (574, 202), (496, 208), (364, 208), (286, 202), (234, 202),
+                 (166, 244), (104, 252), (64, 224), (84, 124)]
+            )
             pts = [v for x, y in shell for v in (x * sx, y * sy)]
-            cv.create_polygon(pts, fill=mix(PANEL, BG, 0.32), outline=mix(LINE2, CYAN, 0.32), width=2, smooth=True)
+            cv.create_polygon(pts, fill=mix(PANEL, BG, 0.42 if is_edge else 0.32),
+                              outline=mix(LINE2, BLUE if is_edge else CYAN, 0.42 if is_edge else 0.32), width=2, smooth=True)
+            if is_edge:
+                # Edge glossy center bezel accent + rear paddle dashed callouts
+                trim = [(346, 70), (514, 70), (576, 186), (492, 224), (368, 224), (284, 186)]
+                cv.create_polygon([v for x, y in trim for v in (x * sx, y * sy)],
+                                  fill=mix(BG, PANEL, 0.25), outline=mix(LINE2, BLUE, 0.4), width=1)
+                cv.create_text(430 * sx, 68 * sy, text='DUALSENSE EDGE', fill=BLUE, font=(NUM, 8, 'bold'))
+                for gx, px_x in ((152, 194), (708, 666)):
+                    cv.create_line(gx * sx, 226 * sy, px_x * sx, 260 * sy, fill=mix(BLUE, LINE2, 0.5), dash=(3, 4), width=px(2))
+                cv.create_text(430 * sx, 278 * sy, text='◄  BACK PADDLES / REAR  ►', fill=DIM, font=(NUM, 8, 'bold'))
             # D-pad cross base + Face base
-            cv.create_oval(134 * sx, 92 * sy, 278 * sx, 190 * sy, fill='', outline=mix(LINE, CYAN, 0.16), width=1)
-            cv.create_oval(582 * sx, 92 * sy, 726 * sx, 190 * sy, fill='', outline=mix(LINE, MAG, 0.16), width=1)
+            y_pad = (86, 178) if is_edge else (92, 190)
+            cv.create_oval(134 * sx, y_pad[0] * sy, 278 * sx, y_pad[1] * sy, fill='', outline=mix(LINE, CYAN, 0.16), width=1)
+            cv.create_oval(582 * sx, y_pad[0] * sy, 726 * sx, y_pad[1] * sy, fill='', outline=mix(LINE, MAG, 0.16), width=1)
             # Stick concentric base rings
+            y_stk = (170, 214) if is_edge else (184, 232)
             for scx in (314, 546):
-                cv.create_oval((scx - 50) * sx, 184 * sy, (scx + 50) * sx, 232 * sy, fill='', outline=LINE2, width=1)
+                cv.create_oval((scx - 50) * sx, y_stk[0] * sy, (scx + 50) * sx, y_stk[1] * sy, fill='', outline=LINE2, width=1)
             # Touchpad lightbar accents
-            cv.create_line(350 * sx, 80 * sy, 350 * sx, 134 * sy, fill=CYAN, width=px(2))
-            cv.create_line(510 * sx, 80 * sy, 510 * sx, 134 * sy, fill=CYAN, width=px(2))
+            tb_y = (76, 126) if is_edge else (80, 134)
+            cv.create_line(350 * sx, tb_y[0] * sy, 350 * sx, tb_y[1] * sy, fill=CYAN, width=px(2))
+            cv.create_line(510 * sx, tb_y[0] * sy, 510 * sx, tb_y[1] * sy, fill=CYAN, width=px(2))
             # Center PS emblem badge (non-clickable reserved indicator)
-            cv.create_oval(412 * sx, 148 * sy, 448 * sx, 184 * sy, fill=PANEL, outline=LINE2, width=1)
-            cv.create_text(430 * sx, 166 * sy, text='PS', fill=DIM, font=(NUM, 9, 'bold'))
+            ps_cy = 156 if is_edge else 166
+            cv.create_oval(412 * sx, (ps_cy - 18) * sy, 448 * sx, (ps_cy + 18) * sy, fill=PANEL, outline=LINE2, width=1)
+            cv.create_text(430 * sx, ps_cy * sy, text='PS', fill=DIM, font=(NUM, 9, 'bold'))
 
-            for key, (cx, cy, bw, bh) in LAYOUT.items():
+            for key, (cx, cy, bw, bh) in layout_dict.items():
                 x0, y0 = (cx - bw / 2) * sx, (cy - bh / 2) * sy
                 x1, y1 = (cx + bw / 2) * sx, (cy + bh / 2) * sy
                 tag = f'btn_{key}'
@@ -2270,7 +2343,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
                 NeonButton(r_c, '删除', lambda s=csrc: save_button_map(ButtonMap(cfg.get('button_map')).remove(s)),
                            w=60, h=24, size=8, color=MAG, bg=PANEL2).pack(side='right', padx=px(6), pady=px(3))
 
-        # Compact overview grid of all 18 physical controls
+        # Compact overview grid of physical controls (18 standard + 4 Edge when active/mapped)
         all_pnl = Panel(f, '全部按键当前映射一览（点击选中编辑）', 'ALL CONTROLS', accent=BLUE)
         all_pnl.pack(fill='x', pady=(0, px(10)))
         all_grid = tk.Frame(all_pnl.body, bg=PANEL); all_grid.pack(fill='x')
@@ -2309,10 +2382,45 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
             elif dst in TARGET_BUTTONS:
                 tab_var.set('手柄按键')
 
+        def sync_layout(force=False):
+            pref = V['pad_layout'].get()
+            target_layout = active_layout()
+            is_edge = target_layout == 'edge'
+            manual = pref in ('PS5 标准', 'PS5 精英')
+            if is_edge:
+                layout_status.configure(
+                    text=tr('当前：PS5 精英手柄（手动切换）' if manual else '当前：PS5 精英手柄（自动识别）'),
+                    fg=CYAN if manual else GREEN,
+                )
+            else:
+                layout_status.configure(
+                    text=tr('当前：PS5 标准手柄（手动切换）' if manual else '当前：PS5 标准手柄（自动识别）'),
+                    fg=CYAN if manual else DIM,
+                )
+            changed = force or target_layout != map_state['layout']
+            map_state['layout'] = target_layout
+            if not is_edge and map_state['selected'] in EDGE_BUTTONS:
+                map_state['selected'] = 'R1'
+                sync_editor_to_key('R1')
+            if changed:
+                cv.configure(height=px(324 if is_edge else 276))
+                if is_edge:
+                    edge_tip.pack(fill='x', pady=(px(4), 0))
+                else:
+                    edge_tip.pack_forget()
+                pad_pnl.title = ('PS5 精英手柄 DualSense Edge（22 键，点击任意按键配置）' if is_edge
+                                 else 'PS5 手柄键位示意图（点击任意按键配置）')
+                pad_pnl.sub = 'DUALSENSE EDGE · 22' if is_edge else 'DUALSENSE · 18'
+                pad_pnl.draw()
+                draw_pad_diagram()
+                refresh_mapping_ui()
+
         def refresh_mapping_ui():
             sel = map_state['selected']
             bm = ButtonMap(cfg.get('button_map'))
             bindings = bm.single_bindings
+            chord_srcs = {p for ch in bm.chord_bindings for p in parse_source(ch)}
+            is_edge = map_state['layout'] == 'edge'
             effective = bindings.get(sel, sel)
             sel_lb.configure(text=tr('当前选中实体键：') + tr(BUTTON_LABELS[sel]))
             cur_lb.configure(text='→  ' + target_label(effective, tr) + ('' if sel in bindings else f'（{tr("原键")}）'),
@@ -2329,6 +2437,10 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
             refresh_chords()
             for src, (cell, slb, dlb) in row_labels.items():
                 dst = bindings.get(src)
+                if src in EDGE_BUTTONS and not is_edge and dst is None and src not in chord_srcs and src != sel:
+                    cell.grid_remove()
+                    continue
+                cell.grid()
                 is_cur = (src == sel)
                 is_sp = dst is not None and (is_combo_target(dst) or is_macro_target(dst))
                 cell.configure(highlightbackground=CYAN if is_cur else (BLUE if is_sp else (AMBER if dst else LINE)))
@@ -2341,10 +2453,13 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
 
         map_state['stop_record'] = stop_record
         map_state['sync_editor'] = sync_editor_to_key
+        map_state['sync_layout'] = sync_layout
         map_state['refresh_ui'] = refresh_mapping_ui
-        draw_pad_diagram()
+        map_state['node_items'] = node_items
+        root._hooks['map_state'] = map_state
+        V['pad_layout'].trace_add('write', lambda *_: sync_layout())
+        sync_layout(force=True)
         sync_editor_to_key(map_state['selected'])
-        refresh_mapping_ui()
 
     build_mapping_page(mapping_page)
     show_mapping()
@@ -2864,6 +2979,8 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
             fg = root.state() != 'iconic'               # minimised: nothing to draw
         except Exception:
             fg = True
+        if 'sync_layout' in map_state:
+            map_state['sync_layout']()
         if cur['p'] == '按键映射' and fg:
             pressed = tuple(s.get('pressed_buttons') or ()) if run else ()
             if pressed != map_state['pressed']:
