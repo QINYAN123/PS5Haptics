@@ -107,7 +107,7 @@ class HapticOut:
     MAX_FRAMES = 4800
     FADE_FRAMES = 144
 
-    def __init__(self, p=None, name=None):
+    def __init__(self, p=None, name=None, edge=False):
         # Own the PortAudio instance when none is passed, and always terminate it in close():
         # a leaked instance initialised on a finished thread breaks every later WASAPI open.
         self.own = p is None
@@ -117,7 +117,8 @@ class HapticOut:
             if self.dev is None:
                 raise LookupError('没有找到 DualSense 音频设备（需要 USB 线或 DS5Dongle 接收器，普通蓝牙不行）')
             self.lock = threading.Lock(); self.xruns = 0; self.overruns = 0; self.failure = None
-            self.speaker_safety = SpeakerSafety()
+            self.edge = bool(edge or ('edge' in str(self.dev.get('name', '')).lower()))
+            self.speaker_safety = SpeakerSafety(edge=self.edge)
             self._use_ring = True
             self._buf = np.zeros((self.RING_CAPACITY, 4), np.float32)
             self._rpos = 0
@@ -242,8 +243,9 @@ class HapticOut:
     def feed(self, left, right, speaker=None, headset=False, block=False):
         n = len(left)
         buf = np.zeros((n, 4), np.float32)
-        if headset != self.speaker_safety.headset:
-            self.speaker_safety = SpeakerSafety(headset=headset)
+        want_edge = bool(getattr(self, 'edge', False))
+        if headset != self.speaker_safety.headset or want_edge != getattr(self.speaker_safety, 'edge', False):
+            self.speaker_safety = SpeakerSafety(headset=headset, edge=want_edge)
         # Feed zeros too, so filter/limiter tails drain when an event ends.
         clean = self.speaker_safety.process(np.zeros(n) if speaker is None else speaker)
         buf[:, 0] = clean; buf[:, 1] = clean

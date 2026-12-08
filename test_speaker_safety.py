@@ -4,8 +4,8 @@ from speaker_safety import SpeakerSafety
 from haptic_dsp import RawSpeaker, HOP
 
 
-def stream(x, block=240, headset=False):
-    guard = SpeakerSafety(headset=headset)
+def stream(x, block=240, headset=False, edge=False):
+    guard = SpeakerSafety(headset=headset, edge=edge)
     return np.concatenate([guard.process(x[i:i+block]) for i in range(0, len(x), block)])
 
 
@@ -18,18 +18,28 @@ class SpeakerTests(unittest.TestCase):
             t = (np.arange(HOP) + block * HOP) / 48000
             tone = (.01 * np.sin(2 * np.pi * 1000 * t)).astype(np.float32)
             renderer.analyse(tone, tone)
-            output.extend(guard.process(renderer.render('原味', .7)))
+            output.extend(guard.process(renderer.render(None, .7, boost=1.0)))
         rms = np.sqrt(np.mean(np.asarray(output[-4800:]) ** 2))
-        self.assertGreater(rms, .027)
-        self.assertLess(rms, .031)
+        expected = .01 * .7 / np.sqrt(2)
+        self.assertGreater(rms, expected * .94)
+        self.assertLess(rms, expected * 1.06)
         self.assertEqual(guard.limited_samples, 0)
+
+        output_2x = []
+        for block in range(60):
+            t = (np.arange(HOP) + block * HOP) / 48000
+            tone = (.01 * np.sin(2 * np.pi * 1000 * t)).astype(np.float32)
+            renderer.analyse(tone, tone)
+            output_2x.extend(guard.process(renderer.render(None, .7, boost=2.0)))
+        rms_2x = np.sqrt(np.mean(np.asarray(output_2x[-2400:]) ** 2))
+        self.assertAlmostEqual(rms_2x / rms, 2.0, delta=0.12)
 
     def test_overload_impulse_and_corrupt_samples(self):
         rng = np.random.default_rng(83)
         x = np.concatenate((np.zeros(4800), rng.normal(0, 5, 24000),
                             [np.nan, np.inf, -np.inf], np.zeros(48000)))
-        for headset, ceiling in ((False, .7), (True, .95)):
-            y = stream(x, headset=headset)
+        for headset, edge, ceiling in ((False, False, .58), (False, True, .48), (True, False, .95)):
+            y = stream(x, headset=headset, edge=edge)
             self.assertTrue(np.isfinite(y).all())
             self.assertLessEqual(np.max(np.abs(y)), ceiling + 1e-6)
             self.assertLess(np.max(np.abs(y[-2400:])), 1e-8)
@@ -60,7 +70,25 @@ class SpeakerTests(unittest.TestCase):
         for eq in r.PRESETS:
             self.assertEqual(np.max(np.abs(r.render(eq, 0))), 0.)
             y = stream(np.tile(r.render(eq, 1), 20))
-            self.assertLessEqual(np.max(np.abs(y)), .700001)
+            self.assertLessEqual(np.max(np.abs(y)), .580001)
+
+    def test_edge_hardware_defaults_and_enable_speaker(self):
+        from ds_hid import DualSenseHID, PID_DUALSENSE, PID_EDGE, speaker_hw_defaults
+        self.assertEqual(speaker_hw_defaults(PID_DUALSENSE), (0x56, 2))
+        self.assertEqual(speaker_hw_defaults(PID_EDGE), (0x4A, 1))
+        for pid, exp_vol, exp_pre, exp_edge in ((PID_DUALSENSE, 0x56, 2, False), (PID_EDGE, 0x4A, 1, True)):
+            sent = []
+            h = DualSenseHID.__new__(DualSenseHID)
+            h.pid = pid
+            h.lock = __import__('threading').Lock()
+            h.dev = type('Dev', (), {'write': lambda _self, data: sent.append(bytes(data))})()
+            self.assertEqual(h.is_edge, exp_edge)
+            h.enable_speaker()
+            pkt = sent[-1]
+            self.assertEqual(pkt[0], 0x02)
+            self.assertEqual(pkt[6], exp_vol)
+            self.assertEqual(pkt[38], exp_pre)
+            self.assertEqual(pkt[8], 3 << 4)
 
     def test_output_channels_keep_grip_pcm(self):
         from ds_audio import HapticOut

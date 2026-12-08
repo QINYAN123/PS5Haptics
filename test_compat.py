@@ -1607,6 +1607,116 @@ def test_v2332_free_button_mapping_and_key_output():
     root.destroy()
 
 
+def test_v2333_speaker_edge_and_manual_gain():
+    from contextlib import ExitStack
+    from tempfile import TemporaryDirectory
+    from unittest.mock import Mock, patch
+    import ps5_haptics_app as app
+    from ds_hid import PID_EDGE
+    from speaker_safety import SpeakerSafety
+    import ui_scifi
+
+    # 1) Runner passes Edge PID flag to output safety, leaves hid.enable_speaker() hardware headroom defaults,
+    # scales both game mix and native pad speaker strictly by manual speaker_gain (hot-reloaded),
+    # and isolates system volume_comp (ep_gain) away from the speaker feed.
+    logs = []
+    cfg = dict(app.DEFAULTS, mode='原生透传', capture='系统', speaker_mode='全部游戏声',
+               speaker_volume=0.5, speaker_gain=2.0, volume_comp=True, voice_gate=False,
+               source_hint='loop', pbz_fx=False, ww_fx=False, ww_vision=False, record_native=False)
+    runner = app.Runner(cfg, logs.append)
+    clock = [100.0]
+
+    hid, engine, vpad, iso = Mock(), Mock(), Mock(), Mock()
+    hid.pid = PID_EDGE
+    hid.firmware_info.return_value = None
+    hid.read_error = None
+    hid.l2 = hid.r2 = 0
+    hid.last = (None, None)
+    hid.reopen_count = 0
+    hid.poll_input.return_value = (0.0, 0.0)
+    hid.buttons.last_action = -100.0
+    hid.buttons.drain.return_value = ()
+    engine.process.side_effect = lambda l, r, _: (l, r, (0.0, 0.0))
+    vpad.feedback.return_value = ((0, 0), False, None)
+    vpad.wave.pull.return_value = (np.zeros(app.HOP, np.float32), np.zeros(app.HOP, np.float32))
+    vpad.triggers.return_value = (None, None, 0)
+    vpad.spk_peak = 0
+    vpad.frames = {'in': 0, 1: 0, 3: 0}
+    vpad.trigger_press_times = (None, None)
+
+    fed_spk_peaks = []
+    fed_grip_peaks = []
+
+    class FakeOut:
+        dev = {'name': 'DualSense Edge Wireless Controller'}
+        failure = None
+        xruns = 0
+        overruns = 0
+        _use_ring = True
+        edge = False
+        speaker_safety = SpeakerSafety()
+        def buffered_s(self): return 0.030
+        def feed(self, left, right, speaker=None, headset=False, block=False):
+            fed_grip_peaks.append(float(np.max(np.abs(left))))
+            fed_spk_peaks.append(float(np.max(np.abs(speaker))) if speaker is not None else 0.0)
+        def close(self): pass
+
+    out_inst = FakeOut()
+    fake_vol = Mock()
+    fake_vol.gain.return_value = 3.5
+
+    t = np.arange(2 * app.HOP) / app.RATE
+    tone = (0.05 * np.sin(2 * np.pi * 1000 * t)).astype(np.float32)
+    stereo_tone = np.column_stack([tone, tone]).astype(np.float32).reshape(-1)
+    blk_idx = [0]
+
+    def get(timeout):
+        clock[0] += 0.25
+        blk_idx[0] += 1
+        if blk_idx[0] == 5:
+            runner.base['speaker_gain'] = 1.0
+            runner.cfg['speaker_gain'] = 1.0
+            runner.live_ver += 1
+        if blk_idx[0] >= 12:
+            runner.stop_ev.set()
+        return stereo_tone
+
+    src = {'name': 'loop', 'defaultSampleRate': app.RATE, 'maxInputChannels': 2}
+    with TemporaryDirectory() as tmp, ExitStack() as ctx:
+        ctx.enter_context(patch.dict(app.__dict__, {}))
+        for name, value in [('rescan', Mock()), ('foreground_window', lambda: 1), ('foreground_exe', lambda *_: ''),
+                            ('HapticOut', Mock(return_value=out_inst)), ('DualSenseHID', Mock(return_value=hid)),
+                            ('VirtualDualSense', Mock(return_value=vpad)), ('Isolation', Mock(return_value=iso)),
+                            ('pa_end', Mock()), ('HapticEngine', Mock(return_value=engine)), ('ROOT', pathlib.Path(tmp))]:
+            ctx.enter_context(patch.object(app, name, value))
+        ctx.enter_context(patch('audio_volume.VolumeMonitor', return_value=fake_vol))
+        ctx.enter_context(patch.object(runner, '_open_loopback', return_value=(Mock(), src, Mock())))
+        ctx.enter_context(patch.object(runner.q, 'get', side_effect=get))
+        ctx.enter_context(patch.object(app.time, 'monotonic', side_effect=lambda: clock[0]))
+        runner.run()
+        assert not (pathlib.Path(tmp) / 'last-error.txt').exists(), logs
+
+    assert out_inst.edge is True and out_inst.speaker_safety.edge is True
+    assert hid.enable_speaker.call_count >= 1
+    assert 'volume' not in hid.enable_speaker.call_args.kwargs
+    # At volume=0.5, gain=2.0 -> speaker peak = 0.05 * 0.5 * 2.0 = 0.05 (unaffected by ep_gain=3.5!),
+    # while grip peak IS scaled by ep_gain=3.5 -> 0.05 * 3.5 = 0.175.
+    assert abs(fed_spk_peaks[1] - 0.05) < 0.005, fed_spk_peaks
+    assert abs(fed_grip_peaks[1] - 0.175) < 0.01, fed_grip_peaks
+    # After hot reload to gain=1.0 -> speaker peak drops to 0.025.
+    assert abs(fed_spk_peaks[-1] - 0.025) < 0.005, fed_spk_peaks
+
+    # 2) Legacy config with speaker_eq='低音饱满' loads safely and UI shows manual gain slider instead of EQ.
+    root = ui_scifi.run_ui(
+        dict(app.DEFAULTS, speaker_eq='低音饱满', speaker_gain=1.5),
+        ui_scifi.DemoRunner, lambda _c: None, lambda: '', None,
+    )
+    assert root._hooks['frames']['游戏'] is not None
+    root._show('设置')
+    root.update_idletasks()
+    root.destroy()
+
+
 if __name__ == '__main__':
     test_scene_suppression()
     test_proc_loopback_multi_pid_and_stickiness()
@@ -1616,6 +1726,7 @@ if __name__ == '__main__':
     test_v2330_speaker_stability()
     test_v2331_ps_screenshot()
     test_v2332_free_button_mapping_and_key_output()
+    test_v2333_speaker_edge_and_manual_gain()
     test_button_map()
     test_game_music_gate()
     test_silent_source_releases_audio_triggers()

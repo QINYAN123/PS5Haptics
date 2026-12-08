@@ -12,9 +12,10 @@ from haptic_dsp import FastSOS
 
 
 class SpeakerSafety:
-    def __init__(self, rate=48000, headset=False):
+    def __init__(self, rate=48000, headset=False, edge=False):
         self.rate = rate
         self.headset = headset
+        self.edge = bool(edge)
         self.delay = round(rate * .005)
         # Even delay makes the forward maximum window unambiguous.
         self.delay += self.delay % 2
@@ -28,7 +29,7 @@ class SpeakerSafety:
         self._attack_zi_one = self.attack_zi.copy()
         self.release = math.exp(-1 / (rate * .080))
         self._rel_pows = self.release ** np.arange(1, round(rate * .05) + 1)
-        self.ceiling = .95 if headset else .70
+        self.ceiling = .95 if headset else (.48 if self.edge else .58)
         self.limited_samples = 0
         self.invalid_samples = 0
         self._pending_active = False

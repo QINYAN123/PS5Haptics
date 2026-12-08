@@ -20,7 +20,7 @@ ROOT = pathlib.Path(sys.executable).resolve().parent if getattr(sys, 'frozen', F
 REPORT_DIR = ROOT / 'diagnostics'
 TL_KEYS = ('snd', 'nat', 'mot', 'fx', 'out_l', 'out_r')        # timeline columns, see Runner.timeline
 CFG_KEYS = ('scene', 'mode', 'fusion', 'trigger_mode', 'grip_profile', 'trigger_profile', 'grip_gain', 'trigger_gain', 'rumble_gain',
-            'speaker_mode', 'speaker_eq', 'speaker_output', 'capture', 'voice_gate', 'skip_center', 'pbz_fx', 'ww_fx', 'ww_vision',
+            'speaker_mode', 'speaker_eq', 'speaker_volume', 'speaker_gain', 'speaker_output', 'capture', 'voice_gate', 'skip_center', 'pbz_fx', 'ww_fx', 'ww_vision',
             'grip_left_gain', 'grip_right_gain', 'trigger_left_gain', 'trigger_right_gain', 'swap_grips', 'volume_comp', 'foreground_exe',
             'trig_preset_L', 'trig_start_L', 'trig_strength_L', 'trig_end_L', 'trig_freq_L',
             'trig_preset_R', 'trig_start_R', 'trig_strength_R', 'trig_end_R', 'trig_freq_R',

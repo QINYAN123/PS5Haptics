@@ -556,84 +556,45 @@ class HapticEngine:
 
 
 SPEAKER_MODES = ('关闭', '全部游戏声', '特殊事件')
-SPEAKER_EQS = ('原味', '低音饱满', '人声清晰')
+SPEAKER_EQS = ('原味',)
 SPEAKER_MODE_ALIAS = {'全部游戏声音': '全部游戏声', '原声': '全部游戏声', '冲击声': '特殊事件', '仅关键事件': '特殊事件', '仅大招/特殊技': '特殊事件',
                       '智能增强': '全部游戏声'}
 
 
 class RawSpeaker:
-    """The pad speaker the PlayStation way: the real sound, only EQ'd, never re-dynamised.
+    """Native controller-speaker pass-through: pure uncolored mono mix with user volume and manual gain.
 
-    One set of filters per block, mixed with fixed weights:
-      base      whole mix, 80 Hz protective high-pass
-      bass      virtual bass: the 45-160 Hz part through a soft square law, low-passed to 400 Hz ->
-                its 2nd harmonic, which the small speaker can play (no hard rectifier = no buzz)
-      presence  2-4.5 kHz (voices, metal, string)
-      top       > 6 kHz (hiss, sibilance)
-    Presets (bass, presence, top):  原味 = untouched, 低音饱满, 人声清晰; event presets for the
-    特殊事件 moments: clang (parry metal), whoosh (dodge), big (ultimate / special), thud (heavy hit).
+    No artificial EQ, virtual bass harmonics, or hidden automatic makeup boost; final speaker
+    high-pass/low-pass and lookahead protection run downstream in SpeakerSafety.
     """
-    PRESETS = {'原味': (0.0, 0.0, 0.0), '低音饱满': (0.9, 0.0, -0.15), '人声清晰': (0.0, 0.45, -0.1),
-               'clang': (0.0, 0.15, -0.20), 'whoosh': (0.15, 0.15, -0.15), 'big': (0.4, 0.10, -0.15), 'thud': (0.4, 0.0, -0.25),
-               None: (0.4, 0.3, 0.0)}
+    PRESETS = {'原味': (0.0, 0.0, 0.0)}
 
     def __init__(self):
-        def f(*a, **k):
-            return FastSOS(butter(*a, fs=RATE, output='sos', **k))
-        self.hp = f(2, 80, 'highpass'); self.lo = f(2, (45, 160), 'bandpass'); self.h_lp = f(2, 400, 'lowpass')
-        self.h_hp = f(1, 70, 'highpass'); self.pr = f(2, (2000, 4500), 'bandpass'); self.top = f(1, 6000, 'highpass')
-        self._filters = (self.hp, self.lo, self.h_lp, self.h_hp, self.pr, self.top)
-        self._z64 = np.zeros(HOP, dtype=np.float64); self._z64.setflags(write=False)
         self._z32 = np.zeros(HOP, dtype=np.float32); self._z32.setflags(write=False)
-        self._z_parts = (self._z64, self._z64, self._z64, self._z64)
-        self.parts = None; self.env = 0.05; self.lv = 0.05; self.mk = 1.0
-        self.prev_mk = 1.0; self.prev_base_rms = 0.0
-
-    @staticmethod
-    def _run(st, x):
-        return st.step(x)
+        self.mono = self._z32
 
     def analyse(self, left, right):
         n = len(left)
-        self.prev_mk = self.mk
-        pk = max(float(np.max(np.abs(left))), float(np.max(np.abs(right)))) if n else 0.0
-        if pk < 1e-8 and not any(flt.active for flt in self._filters):
-            self.parts = self._z_parts if n == HOP else (np.zeros(n, np.float64),) * 4
-            self.env *= 0.995
-            self.mk += (min(4.0, max(1.0, 0.14 / max(self.lv, 1e-4))) - self.mk) * 0.02
+        if not n:
+            self.mono = np.zeros(0, dtype=np.float32)
             return
-        x = (left + right) * 0.5
-        b = self.lo.step(x, pk)
-        b_pk = float(np.max(np.abs(b))) if len(b) else 0.0
-        self.env = max(b_pk, self.env * 0.995)
-        h_in = (b * b) / max(self.env, 1e-3) if (b_pk > 0.0 or self.lo.active) else b
-        h_lp_out = self.h_lp.step(h_in, b_pk * b_pk / max(self.env, 1e-3) if b_pk else 0.0)
-        h = self.h_hp.step(h_lp_out)
-        self.parts = (self.hp.step(x, pk), h, self.pr.step(x, pk), self.top.step(x, pk))
-        base = self.parts[0]
-        rms = math.sqrt(float(np.dot(base, base)) / len(base)) if len(base) else 0.0
-        if rms > 1e-4:                                   # silence does not count (no boost creeping up)
-            self.lv = self.lv * 0.98 + rms * 0.02
-        self.mk += (min(4.0, max(1.0, 0.14 / max(self.lv, 1e-4))) - self.mk) * 0.02
+        hi_l, lo_l = float(np.max(left)), float(np.min(left))
+        hi_r, lo_r = float(np.max(right)), float(np.min(right))
+        pk = max(hi_l, -lo_l, hi_r, -lo_r)
+        if pk < 1e-8:
+            self.mono = self._z32 if n == HOP else np.zeros(n, dtype=np.float32)
+            return
+        self.mono = ((np.asarray(left, dtype=np.float32) + np.asarray(right, dtype=np.float32)) * np.float32(0.5))
 
-    def render(self, preset, volume, boost=1.0):
-        base, h, pr, top = self.parts
-        if base is self._z64:
-            self.prev_base_rms = 0.0
-            return self._z32
-        wb, wp, wt = self.PRESETS.get(preset, self.PRESETS['原味'])
-        n = len(base)
-        base_rms = math.sqrt(float(np.dot(base, base)) / n) if n else 0.0
-        if n and wb != 0.0:
-            rms_ramp = (np.linspace(self.prev_base_rms, base_rms, n, dtype=np.float64)
-                        if abs(base_rms - self.prev_base_rms) > 1e-6 else base_rms)
-            y = base + wb * h * (rms_ramp + 1e-4) * 4 + wp * pr + wt * top
-        else:
-            y = base + wp * pr + wt * top
-        self.prev_base_rms = base_rms
-        mk = (np.linspace(self.prev_mk, self.mk, n, dtype=np.float64)
-              if n and abs(self.mk - self.prev_mk) > 1e-6 else self.mk)
-        return (y * np.clip(volume, 0., 1.) * boost * 1.5 * mk).astype(np.float32)  # final output lookahead limiter preserves waveform
+    def render(self, preset=None, volume=1.0, boost=1.0):
+        x = self.mono
+        n = len(x)
+        if x is self._z32 or not n:
+            return self._z32 if n == HOP else np.zeros(n, dtype=np.float32)
+        scale = float(np.clip(volume, 0.0, 1.0)) * max(0.0, float(boost))
+        if scale <= 0.0:
+            return self._z32 if n == HOP else np.zeros(n, dtype=np.float32)
+        return (x * np.float32(scale)).astype(np.float32)
 
 
 class SmartSpeaker:

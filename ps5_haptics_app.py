@@ -16,7 +16,7 @@ import numpy as np
 import pyaudiowpatch as pa
 from scipy.signal import butter
 from ds_audio import HapticOut, RATE, pa_new, pa_end, pa_open, rescan, close_stream
-from ds_hid import DualSenseHID, effect_vibration, effect_off, effect_zones
+from ds_hid import DualSenseHID, PID_EDGE, effect_vibration, effect_off, effect_zones
 import trigger_presets
 from selfcheck import TL_KEYS
 from haptic_dsp import FastSOS, HapticEngine, HOP, GRIP_PROFILES, TRIGGER_PROFILES, RawSpeaker, SPEAKER_MODES, SPEAKER_MODE_ALIAS, HAPTIC_STYLES
@@ -36,7 +36,7 @@ ROOT = pathlib.Path(sys.executable).resolve().parent if getattr(sys, 'frozen', F
 CONFIG = ROOT / 'config.json'
 DEFAULTS = {'grip_profile': '均衡', 'trigger_profile': '均衡冲击', 'grip_gain': 1.0, 'trigger_gain': 1.0,
             'skip_center': True, 'foreground_exe': '', 'source_hint': '',
-            'mode': '原生透传', 'fusion': '叠加', 'trigger_mode': '自动', 'rumble_gain': 1.0, 'speaker_mode': '特殊事件', 'speaker_eq': '原味', 'speaker_volume': 0.8, 'haptic_style': '游戏', 'pbz_fx': True, 'ww_fx': True, 'ww_enabled': True,
+            'mode': '原生透传', 'fusion': '叠加', 'trigger_mode': '自动', 'rumble_gain': 1.0, 'speaker_mode': '特殊事件', 'speaker_eq': '原味', 'speaker_volume': 0.8, 'speaker_gain': 1.0, 'haptic_style': '游戏', 'pbz_fx': True, 'ww_fx': True, 'ww_enabled': True,
             'cinema_rumble': 1.0, 'cinema_kick': 1.0, 'cinema_trigger': 1.0, 'music_kick': 1.0, 'music_tick': 1.0, 'music_trigger': 1.0, 'record_native': True, 'event_fx': True,
             'trigger_press_gate': True, 'ps_screenshot': False, 'ps_screenshot_mode': SHOT_DEFAULT_MODE,
             **trigger_presets.scene_defaults(), 'user_games': [],
@@ -479,7 +479,7 @@ class Runner:
     def run(self):
         p = None; out = hid = stream = vpad = iso = None; error = None; vision = None; watcher = None; trace = None; volume = None
         music_gate = None
-        voice_gate = None; pad_tap = None; g_env = 0.05; g_gain = 1.0; g_out_pk = 0.0; spk_clip = None; gsp_flt = FastSOS(GSP_LOWCUT)
+        voice_gate = None; pad_tap = None; g_out_pk = 0.0; spk_clip = None
         try:                                         # a game with its own settings already running: start with them (routing is fixed per run)
             import proc_loopback as plb
             here = foreground_exe()
@@ -513,6 +513,11 @@ class Runner:
             ch = src['maxInputChannels']; rate = int(src['defaultSampleRate'])
             self.stats['source'] = f"{src['name']}  {ch}声道 {rate}Hz"
             hid = DualSenseHID()                        # open the REAL pad before any virtual one exists
+            if getattr(hid, 'pid', None) == PID_EDGE and hasattr(out, 'edge'):
+                out.edge = True
+                if hasattr(out, 'speaker_safety') and not getattr(out.speaker_safety, 'edge', False):
+                    from speaker_safety import SpeakerSafety
+                    out.speaker_safety = SpeakerSafety(headset=out.speaker_safety.headset, edge=True)
             real_out = out.dev['name']
             fw = hid.firmware_info()
             if fw:
@@ -593,7 +598,7 @@ class Runner:
                     if self.cfg.get('record_native'):
                         spk_clip = SpeakerClip(ROOT / 'traces')
             if self.cfg.get('speaker_mode', '冲击声') != '关闭':
-                try: hid.enable_speaker(volume=0x64, headset=self.cfg.get('speaker_output') == '耳机孔')          # undo a mute / headset routing left by a game
+                try: hid.enable_speaker(headset=self.cfg.get('speaker_output') == '耳机孔')          # undo a mute / headset routing left by a game
                 except Exception: pass
             try: hid.set_lightbar(0, 80, 255)
             except Exception: pass
@@ -612,6 +617,7 @@ class Runner:
                 finally:
                     pad_probe_busy = False
             rum = RumbleCoil(); clicks = ButtonClicks(); vol = self.cfg.get('speaker_volume', 0.6)
+            spk_gain = max(0.1, min(4.0, float(self.cfg.get('speaker_gain', 1.0))))
             spk_mode = SPEAKER_MODE_ALIAS.get(self.cfg.get('speaker_mode', '全部游戏声'), self.cfg.get('speaker_mode', '全部游戏声'))
             spk_eq = self.cfg.get('speaker_eq', '原味')
             spk = RawSpeaker() if spk_mode != '关闭' else None
@@ -762,7 +768,7 @@ class Runner:
                                  f'{(pr.max_gap * 1000 if pr else 0):.0f} ms，重连 {pr.reattach if pr else 0} 次，'
                                  f'积压清空 {self.stats.get("resync", 0)} 次，丢块 {self.stats["late"]}'
                                  + (f'，游戏原生扬声器峰值 {self.stats.get("game_spk", 0)}（断续 {pad_tap.underruns if pad_tap else 0} 次）（{vpad.spk_frames} 帧有声）' if native and vpad is not None else '')
-                                 + (f'，转到真手柄峰值 {g_out_pk:.2f}（当前增益 {g_gain:.1f}x）' if pad_tap is not None else '')
+                                 + (f'，转到真手柄峰值 {g_out_pk:.2f}（手动增益 {spk_gain:.1f}x）' if pad_tap is not None else '')
                                  + (f'，缓冲 {out.buffered_s() * 1000:.0f} ms，输出溢出 {getattr(out, "overruns", 0)} 次' if use_ring else '')
                                  + f'，输出欠载 {out.xruns} 次，扬声器限幅 {out.speaker_safety.limited_samples} 采样，异常采样 {out.speaker_safety.invalid_samples}')
                         g_out_pk = 0.0
@@ -872,6 +878,7 @@ class Runner:
                         live_seen = self.live_ver
                         suppress_background = suppression_enabled(self.base)
                         vol = self.cfg.get('speaker_volume', 0.6)
+                        spk_gain = max(0.1, min(4.0, float(self.cfg.get('speaker_gain', 1.0))))
                         spk_mode = SPEAKER_MODE_ALIAS.get(self.cfg.get('speaker_mode', '全部游戏声'), self.cfg.get('speaker_mode', '全部游戏声'))
                         spk_eq = self.cfg.get('speaker_eq', '原味'); spk_assert = 0.0   # output path applies at once
                         if self.pad_filter is not None:
@@ -1049,13 +1056,14 @@ class Runner:
                 hid_reopens = cur_hid_reopens
                 if need_spk_assert:   # route on change, HID reconnect, or periodically in 普通 mode only
                     spk_assert = time.monotonic()
-                    try: hid.enable_speaker(volume=0x64, headset=spk_cfg_now[1])
+                    try: hid.enable_speaker(headset=spk_cfg_now[1])
                     except Exception: pass
                 while len(pend_l) >= HOP and out.failure is None:
                     bl, br = pend_l[:HOP], pend_r[:HOP]; pend_l, pend_r = pend_l[HOP:], pend_r[HOP:]
                     produced += HOP
                     if not active:
                         bl = _z_hop32; br = _z_hop32
+                    spk_l, spk_r = bl, br
                     if ep_gain != 1.0 and source_endpoint:           # haptics only: the speaker keeps following the system volume
                         bl = np.clip(bl * ep_gain, -1, 1); br = np.clip(br * ep_gain, -1, 1)
                     wl, wr, trig = eng.process(bl, br, press)
@@ -1150,33 +1158,21 @@ class Runner:
                         wl = np.clip(wl + fl, -1, 1).astype(np.float32); wr = np.clip(wr + fr, -1, 1).astype(np.float32)
                     sp = se = None
                     gsp = pad_tap.pull(HOP) if pad_tap is not None else None     # game's own pad-speaker sound
-                    if gsp is not None:
-                        if spk_clip is not None:
-                            spk_clip.feed(gsp)                         # raw, before anything below
-                        # the tiny speaker cannot play below ~150 Hz: with the make-up gain it only rattles (no other EQ)
-                        gsp = gsp_flt.step(gsp).astype(np.float32)
-                        # the game mixes its pad-speaker cues quietly (on PS5 the console volume lifts them):
-                        # slow make-up gain to ~70 % peak, at most 10x; the speaker-volume slider applies on top
-                        gpk_now = float(np.max(np.abs(gsp)))
-                        g_env = max(gpk_now, g_env * 0.9995, 0.02)
-                        g_target = min(10.0, 0.7 / g_env)
-                        g_next = g_gain + (g_target - g_gain) * 0.1
-                        if gpk_now > 0.0:
-                            gsp = gsp * np.linspace(g_gain, g_next, len(gsp))
-                        g_gain = g_next
+                    if gsp is not None and spk_clip is not None:
+                        spk_clip.feed(gsp)                             # raw, before volume/safety scaling
                     if spk is not None:
                         need_spk = spk_eff in ('全部游戏声', '特殊事件') or spk_mix > 0.0
                         if need_spk:
-                            spk.analyse(bl, br)
+                            spk.analyse(spk_l, spk_r)
                         if spk_eff == '全部游戏声':
-                            sp = spk.render(spk_eq, vol)
+                            sp = spk.render(None, vol, spk_gain)
                         elif spk_eff == '游戏原生':
-                            sp = (gsp * vol).astype(np.float32) if gsp is not None else None
+                            sp = (gsp * vol * spk_gain).astype(np.float32) if gsp is not None else None
                         if gsp is not None:
-                            g_out_pk = max(g_out_pk, float(np.max(np.abs(gsp))) * vol)
+                            g_out_pk = max(g_out_pk, float(np.max(np.abs(gsp))) * vol * spk_gain)
                         ev_on = fx is not None and fx.speaker_on() and spk_eff == '特殊事件'
-                        if ev_on or spk_mix:                       # 特殊事件: the moment's own sound, its EQ, louder
-                            se = spk.render(fx.speaker_eq if (fx is not None and fx.speaker_eq) else None, vol, 1.0)
+                        if ev_on or spk_mix:                       # 特殊事件: native game audio directly with user manual gain
+                            se = spk.render(None, vol, spk_gain)
                     if se is not None:                             # key event (parry, perfect dodge, ultimate...):
                         spk_want = 1.0 if ev_on else 0.0           # crossfade in / out
                         if spk_want or spk_mix:

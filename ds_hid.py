@@ -14,8 +14,21 @@ import hid
 from button_haptics import ControlTracker
 
 VID = 0x054C
-PIDS = (0x0CE6, 0x0DF2)   # DualSense, DualSense Edge
+PID_DUALSENSE = 0x0CE6
+PID_EDGE = 0x0DF2
+PIDS = (PID_DUALSENSE, PID_EDGE)   # DualSense, DualSense Edge
 NEUTRAL_INPUT = bytes([1, 128, 128, 128, 128, 0, 0, 0, 8] + [0] * 24 + [0x80, 0, 0, 0, 0x80] + [0] * 26)
+
+
+def speaker_hw_defaults(pid):
+    """Conservative hardware (speaker_volume, preamp_gain) per controller PID.
+
+    DualSense Edge (0x0DF2) has a noticeably hotter internal speaker amp than standard DualSense;
+    lowering both firmware speaker volume and preamp leaves analog headroom to stop transient pops.
+    """
+    if pid == PID_EDGE:
+        return 0x4A, 1
+    return 0x56, 2
 
 
 def battery_status(r):
@@ -179,11 +192,20 @@ class DualSenseHID:
             return None
         return parse_firmware_info(b)
 
-    def enable_speaker(self, volume=0x64, preamp=4, headset=False):
+    @property
+    def is_edge(self):
+        return getattr(self, 'pid', None) == PID_EDGE
+
+    def enable_speaker(self, volume=None, preamp=None, headset=False):
         """Route ch1/ch2 to the built-in speaker (or the headset jack) at a set volume. A game that owned the pad before
         (e.g. via libScePad) may have left the speaker muted or routed to the headset.
         preamp: speaker pre-amplifier gain 0..7 (byte 38, valid flag1 bit 7 = audio control 2);
-        the firmware default is the lowest step, which is easily drowned out by the TV."""
+        defaults are tuned per controller PID (Edge vs standard DualSense) to prevent amp clipping."""
+        def_vol, def_pre = speaker_hw_defaults(getattr(self, 'pid', PID_DUALSENSE))
+        if volume is None:
+            volume = def_vol
+        if preamp is None:
+            preamp = def_pre
         rep = bytearray(48); rep[0] = 0x02
         rep[1] = 0x10 | 0x20 | 0x80           # valid: headset volume + speaker volume + audio control
         rep[2] = 0x80                         # valid: audio control 2 (preamp gain)

@@ -250,9 +250,10 @@ class Segmented(tk.Canvas):
 
 
 class Slider(tk.Canvas):
-    def __init__(self, master, label, var, frm=0, to=200, unit='%', bg=PANEL, color=CYAN, hint=''):
+    def __init__(self, master, label, var, frm=0, to=200, unit='%', bg=PANEL, color=CYAN, hint='', step=1, fmt=None):
         super().__init__(master, height=px(56), bg=bg, highlightthickness=0, bd=0, cursor='hand2')
         self.label, self.var, self.frm, self.to, self.unit, self.bgc, self.color, self.hint = label, var, frm, to, unit, bg, color, hint
+        self.step, self.fmt = max(1e-6, float(step)), fmt
         self.bind('<Configure>', lambda e: self.draw()); self.bind('<Button-1>', self._drag); self.bind('<B1-Motion>', self._drag)
         # no mouse wheel here: the wheel scrolls the page (it used to change a slider the pointer passed over)
         var.trace_add('write', lambda *a: self.draw())
@@ -266,16 +267,19 @@ class Slider(tk.Canvas):
     def _drag(self, e):
         x0, x1, _ = self._geom()
         t = max(0.0, min(1.0, (e.x - x0) / max(1, x1 - x0)))
-        self.var.set(round(self.frm + t * (self.to - self.frm)))
+        raw = self.frm + t * (self.to - self.frm)
+        val = self.frm + round((raw - self.frm) / self.step) * self.step
+        self.var.set(max(self.frm, min(self.to, val)))
 
     def draw(self):
         self.delete('all'); x0, x1, y = self._geom()
         if x1 - x0 < 20: return
-        v = self.var.get(); t = (v - self.frm) / (self.to - self.frm); xv = x0 + t * (x1 - x0)
+        v = self.var.get(); t = max(0.0, min(1.0, (v - self.frm) / max(1e-6, self.to - self.frm))); xv = x0 + t * (x1 - x0)
         self.create_text(x0, px(12), text=self.label, anchor='w', fill=TEXT, font=(ZH, 10))
         if self.hint:
             self.create_text(x0 + px(8) + len(self.label) * px(14), px(12), text=self.hint, anchor='w', fill=FAINT, font=(ZH, 8))
-        self.create_text(x1, px(12), text=f'{int(round(v))}{self.unit}', anchor='e', fill=self.color, font=(NUMB, 13))
+        val_txt = self.fmt(v) if self.fmt is not None else f'{int(round(v))}{self.unit}'
+        self.create_text(x1, px(12), text=val_txt, anchor='e', fill=self.color, font=(NUMB, 13))
         for i in range(21):                                                    # ruler ticks
             x = x0 + i * (x1 - x0) / 20; big = i % 5 == 0
             self.create_line(x, y + px(7), x, y + px(12 if big else 9), fill=LINE2 if big else LINE)
@@ -711,7 +715,8 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         'skip_center': tk.BooleanVar(value=cfg['skip_center']), 'foreground_exe': tk.StringVar(value=cfg['foreground_exe']),
         'mode': tk.StringVar(value=cfg['mode']), 'fusion': tk.StringVar(value=FUSION_ALIAS.get(cfg['fusion'], cfg['fusion'])),
         'rumble_gain': tk.DoubleVar(value=cfg['rumble_gain'] * 100), 'speaker_mode': tk.StringVar(value={'仅大招/特殊技': '仅关键事件', '智能增强': '全部游戏声音'}.get(cfg['speaker_mode'], cfg['speaker_mode'])),
-        'speaker_volume': tk.DoubleVar(value=cfg['speaker_volume'] * 100), 'record_native': tk.BooleanVar(value=cfg.get('record_native', True)),
+        'speaker_volume': tk.DoubleVar(value=cfg['speaker_volume'] * 100), 'speaker_gain': tk.DoubleVar(value=cfg.get('speaker_gain', 1.0) * 100),
+        'record_native': tk.BooleanVar(value=cfg.get('record_native', True)),
         'event_fx': tk.BooleanVar(value=cfg.get('event_fx', True)), 'ww_vision': tk.BooleanVar(value=cfg.get('ww_vision', True)),
         'ww_skill_icons': tk.BooleanVar(value=cfg.get('ww_skill_icons', False)),
         'ww_skill_shadow': tk.BooleanVar(value=cfg.get('ww_skill_shadow', False)),
@@ -719,7 +724,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         'ww_bike_audio': tk.BooleanVar(value=cfg.get('ww_bike_audio', True)),
         'ww_click_gate': tk.BooleanVar(value=cfg.get('ww_click_gate', True)), 'game_profiles': tk.BooleanVar(value=cfg.get('game_profiles', True)), 'capture': tk.StringVar(value=cfg.get('capture', '自动')), 'speaker_scene': tk.BooleanVar(value=cfg.get('speaker_scene', True)), 'pbz_log_dir': tk.StringVar(value=cfg.get('pbz_log_dir', '')),
     }
-    PCT = ('grip_gain', 'trigger_gain', 'rumble_gain', 'speaker_volume', 'cinema_rumble', 'cinema_kick', 'cinema_trigger',
+    PCT = ('grip_gain', 'trigger_gain', 'rumble_gain', 'speaker_volume', 'speaker_gain', 'cinema_rumble', 'cinema_kick', 'cinema_trigger',
            'music_kick', 'music_tick', 'music_trigger', 'button_gain', 'stick_dz_l', 'stick_dz_r', 'grip_left_gain', 'grip_right_gain', 'trigger_left_gain', 'trigger_right_gain')
 
     # ---- scenes: every usage scenario keeps its own complete setup
@@ -731,11 +736,11 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
                     else tk.IntVar(value=v) if isinstance(v, int) else tk.StringVar(value=v)) for k, v in vals.items()}
     SCENE_DEF = {
         '游戏': dict(mode='原生透传', fusion='叠加', trigger_mode='自动', custom_fusion='叠加', custom_trigger_mode='叠加', custom_speaker_mode='全部游戏声', grip_profile='均衡', trigger_profile='均衡冲击', grip_gain=1.0, trigger_gain=1.0,
-                   rumble_gain=1.0, speaker_mode='特殊事件', speaker_eq='原味', speaker_volume=0.6, capture='自动', skip_center=True, button_haptics=False, trigger_haptics=False, stick_haptics=False, touch_haptics=False, button_gain=1.0, speaker_output='扬声器', grip_left_gain=1.0, grip_right_gain=1.0, trigger_left_gain=1.0, trigger_right_gain=1.0),
+                   rumble_gain=1.0, speaker_mode='特殊事件', speaker_eq='原味', speaker_volume=0.6, speaker_gain=1.0, capture='自动', skip_center=True, button_haptics=False, trigger_haptics=False, stick_haptics=False, touch_haptics=False, button_gain=1.0, speaker_output='扬声器', grip_left_gain=1.0, grip_right_gain=1.0, trigger_left_gain=1.0, trigger_right_gain=1.0),
         '影院': dict(mode='普通', fusion='叠加', trigger_mode='自动', grip_profile='均衡', trigger_profile='均衡冲击', grip_gain=1.0, trigger_gain=0.8,
-                   rumble_gain=1.0, speaker_mode='全部游戏声', speaker_eq='低音饱满', speaker_volume=0.7, capture='自动', skip_center=True, button_haptics=False, trigger_haptics=False, stick_haptics=False, touch_haptics=False, button_gain=1.0, speaker_output='扬声器', grip_left_gain=1.0, grip_right_gain=1.0, trigger_left_gain=1.0, trigger_right_gain=1.0),
+                   rumble_gain=1.0, speaker_mode='全部游戏声', speaker_eq='原味', speaker_volume=0.7, speaker_gain=1.0, capture='自动', skip_center=True, button_haptics=False, trigger_haptics=False, stick_haptics=False, touch_haptics=False, button_gain=1.0, speaker_output='扬声器', grip_left_gain=1.0, grip_right_gain=1.0, trigger_left_gain=1.0, trigger_right_gain=1.0),
         '音乐': dict(mode='普通', fusion='叠加', trigger_mode='自动', grip_profile='均衡', trigger_profile='均衡冲击', grip_gain=1.0, trigger_gain=1.0,
-                   rumble_gain=1.0, speaker_mode='全部游戏声', speaker_eq='低音饱满', speaker_volume=0.6, capture='自动', skip_center=False, button_haptics=False, trigger_haptics=False, stick_haptics=False, touch_haptics=False, button_gain=1.0, speaker_output='扬声器', grip_left_gain=1.0, grip_right_gain=1.0, trigger_left_gain=1.0, trigger_right_gain=1.0),
+                   rumble_gain=1.0, speaker_mode='全部游戏声', speaker_eq='原味', speaker_volume=0.6, speaker_gain=1.0, capture='自动', skip_center=False, button_haptics=False, trigger_haptics=False, stick_haptics=False, touch_haptics=False, button_gain=1.0, speaker_output='扬声器', grip_left_gain=1.0, grip_right_gain=1.0, trigger_left_gain=1.0, trigger_right_gain=1.0),
     }
     import trigger_presets as TP
     for sc, defaults in SCENE_DEF.items():
@@ -1675,16 +1680,15 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         tk.Label(fr, text='播放', bg=PANEL, fg=TEXT, font=(ZH, 10), width=6 if i18n.LANG == 'zh' else 10, anchor='w').pack(side='left')
         Segmented(fr, sv['speaker_mode'], SPEAKER_MODES, cell=124, color=BLUE, rec='特殊事件' if sc == '游戏' else '全部游戏声').pack(side='left')
         fr = tk.Frame(pnl.body, bg=PANEL); fr.pack(fill='x', pady=(px(8), 0))
-        tk.Label(fr, text='音色', bg=PANEL, fg=TEXT, font=(ZH, 10), width=6 if i18n.LANG == 'zh' else 10, anchor='w').pack(side='left')
-        Segmented(fr, sv['speaker_eq'], SPEAKER_EQS, cell=124, color=BLUE, rec='原味' if sc == '游戏' else '低音饱满').pack(side='left')
-        fr = tk.Frame(pnl.body, bg=PANEL); fr.pack(fill='x', pady=(px(8), 0))
         tk.Label(fr, text='输出到', bg=PANEL, fg=TEXT, font=(ZH, 10), width=6 if i18n.LANG == 'zh' else 10, anchor='w').pack(side='left')
         Segmented(fr, sv['speaker_output'], ('扬声器', '耳机孔'), cell=124, color=BLUE, rec='扬声器').pack(side='left')
         Slider(pnl.body, '扬声器音量', sv['speaker_volume'], 0, 100, color=BLUE).pack(fill='x', pady=(px(8), 0))
+        Slider(pnl.body, '音量增益', sv['speaker_gain'], 50, 400, color=BLUE, step=10,
+               hint='默认 1.0x 原声直出；偏小再调高，爆音可调低', fmt=lambda v: f'{v / 100:.1f}x').pack(fill='x', pady=(px(4), 0))
         tk.Label(pnl.body, justify='left', anchor='w', bg=PANEL, fg=DIM, font=(ZH, 9), wraplength=px(900), text=(
-            '全部游戏声：手柄扬声器播放完整的游戏声音，并且覆盖游戏自己发给手柄扬声器的声音。音色：原味 = 不改；低音饱满 = 用倍频补出小喇叭放不出的低音；人声清晰 = 突出人声和金属声。\n'
-            '特殊事件：不接管游戏自己的手柄扬声器，游戏发什么就原样播放什么（要用原生透传）；影之刃零同时保留事件适配。游戏第一次发声前无法判断，所以可能先放一下全部游戏声。没用手柄扬声器的游戏、电影、音乐会自动按全部游戏声播放。\n'
-            '手柄插了耳机时从耳机出声。')).pack(fill='x', pady=(px(8), 0))
+            '已取消人工 EQ 和锁死高倍自动增益，直接输出原生手柄扬声器声音，并针对普通版与 Edge 精英手柄分别做硬件安全限幅防爆音。\n'
+            '全部游戏声：播放完整游戏声音；特殊事件：在原生透传下优先播放游戏自带的手柄扬声器音效，没用手柄扬声器的游戏会自动放全部游戏声。\n'
+            '音量增益：默认 1.0x 原声直出，遇到偏小的游戏可手动调高（最高 4.0x），发现爆音可调低至 0.5x–1.0x。手柄插了耳机时从耳机出声。')).pack(fill='x', pady=(px(8), 0))
         pnl = Panel(f, '操作触感', 'CONTROLS', accent=GREEN); pnl.pack(fill='x', pady=(0, px(10)))
         grid = tk.Frame(pnl.body, bg=PANEL); grid.pack(fill='x')
         for i, (text, key, sub_text) in enumerate((('按键', 'button_haptics', '按下和松开时，对应一侧的握把轻点一下'),
@@ -2880,8 +2884,9 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
                                f"{'（游戏没用手柄扬声器，自动全部游戏声）' if cfg.get('speaker_mode') == '特殊事件' and s.get('spk_eff') == '全部游戏声' else ''}  ·  电平 {'▮' * int(min(1, spv) * 12):<12} {spv:.2f}  ·  延迟 {s.get('lag_ms', 0)} ms  ·  断流 {s.get('xruns', 0)}") if run else '—',
                              CYAN if spv > 0.02 else DIM)
             scn = cfg.get('scene', '游戏') if run else V['scene'].get()
+            gain_v = cfg.get('speaker_gain', 1.0) if run else SC('speaker_gain') / 100
             info['场景'].set(f"{scn}  ·  扬声器 {cfg.get('speaker_mode', '') if run else SC('speaker_mode')}"
-                             f"（{cfg.get('speaker_eq', '') if run else SC('speaker_eq')}）", CYAN)
+                             f"（{gain_v:.1f}x）", CYAN)
             info['游戏专属'].set(s.get('profile') or '无（通用）', GREEN if s.get('profile') else DIM)
             info['前台'].set(('工作中' if s.get('active') else '等待目标游戏到前台') if run else '—', TEXT if s.get('active') else AMBER)
             info['丢块'].set(str(s.get('late', 0)) if run else '—', MAG if s.get('late', 0) > 50 else TEXT)
