@@ -163,7 +163,7 @@ class HapticOut:
     RING_CAPACITY = 9600
     PRIME_FRAMES = 960
     TARGET_FRAMES = 960
-    MAX_FRAMES = 4800
+    MAX_FRAMES = 6720
     FADE_FRAMES = 144
 
     def __init__(self, p=None, name=None, edge=False, prefer_edge=None):

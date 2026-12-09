@@ -431,11 +431,14 @@ class Runner:
             use_default = not hint
             if use_default:
                 wasapi = p.get_host_api_info_by_type(pa.paWASAPI)
-                hint = p.get_device_info_by_index(wasapi['defaultOutputDevice'])['name']
+                def_idx = wasapi.get('defaultOutputDevice', -1)
+                if def_idx is None or def_idx < 0:
+                    raise LookupError('当前没有可用的默认声音输出设备，请在 Windows 声音设置里选择音箱或耳机')
+                hint = p.get_device_info_by_index(def_idx)['name']
                 if 'dualsense' in hint.lower():
                     raise PermissionError('默认声音输出设备是 PS5 手柄本身。请在 Windows 声音设置里把默认输出改回音箱/电视，再点开始。')
             candidates = [d for d in p.get_loopback_device_info_generator()
-                          if 'dualsense' not in d['name'].lower()]
+                          if 'dualsense' not in d['name'].lower() and d.get('maxInputChannels', 0) > 0]
             src = next((d for d in candidates
                         if d['name'].removesuffix(' [Loopback]').casefold() == hint.casefold()), None)
             if src is None and not use_default:
@@ -444,7 +447,13 @@ class Runner:
                     src = matches[0]
             if src is None:
                 raise LookupError('找不到唯一的声音输出设备环回（loopback）：' + hint)
-            return p, src, self._open_stream(p, src)
+            try:
+                stream = self._open_stream(p, src)
+            except OSError as exc:
+                if getattr(exc, 'errno', None) == -9996 or 'Invalid device' in str(exc):
+                    raise OSError(f"无法打开音频环回设备「{src['name']}」（请检查 Windows 默认输出或切换「声音来源」）：{exc}") from exc
+                raise
+            return p, src, stream
         except Exception:
             pa_end(p)
             raise

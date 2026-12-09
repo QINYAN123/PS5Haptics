@@ -1949,6 +1949,130 @@ def test_v2335_regressions():
     assert float(np.max(np.abs(pulled[:, 3]))) > 0.6
 
 
+def test_v2336_github_issue_fixes():
+    import pathlib
+    from tempfile import TemporaryDirectory
+    from unittest.mock import Mock, patch
+    import numpy as np
+    import ds_audio
+    import ds_hid
+    from pad_speaker import PadSpeakerTap
+    import ps5_haptics_app as app
+    from takeover import Isolation, IsolationUnavailable
+    import xds
+
+    # 1) Issue #12 & #1: exclude virtual HID paths and survive >2.4s USB re-enumeration on a new path.
+    with patch.object(ds_hid, 'is_virtual_hid', side_effect=lambda p: p == b'virtual'):
+        assert ds_hid._rank({'product_id': ds_hid.PID_DUALSENSE, 'path': b'virtual', 'usage_page': 1, 'usage': 5, 'interface_number': 3}) is None
+        assert ds_hid._rank({'product_id': ds_hid.PID_DUALSENSE, 'path': b'physical', 'usage_page': 1, 'usage': 5, 'interface_number': 3}) == 0
+
+    opened = []
+    class _FakeHidDev:
+        def __init__(self):
+            self.p = None
+            self.calls = 0
+        def open_path(self, p):
+            opened.append(p)
+            # Fail until attempt 14, then only accept the newly re-enumerated path 'phys_new'.
+            if len(opened) < 15 or p != b'phys_new':
+                raise OSError('device re-enumerating')
+            self.p = p
+        def set_nonblocking(self, _): pass
+        def read(self, *_a): return []
+        def close(self): pass
+
+    h = ds_hid.DualSenseHID.__new__(ds_hid.DualSenseHID)
+    h.dev = _FakeHidDev(); h.path = b'phys_old'; h.pid = ds_hid.PID_DUALSENSE
+    h.lock = threading.Lock(); h.reader_stop = threading.Event()
+    h.last = ('x', 'y'); h.last_write = 1.0; h.reopen_count = 0
+    with patch.object(h.reader_stop, 'wait', return_value=False), \
+            patch.object(ds_hid, 'find_path', return_value=(b'phys_new', ds_hid.PID_DUALSENSE)), \
+            patch.object(ds_hid.hid, 'device', side_effect=_FakeHidDev):
+        assert h._reopen_reader() is True
+    assert h.path == b'phys_new' and h.reopen_count == 1 and h.last == (None, None)
+
+    # 2) Issue #9 & #7: clean up orphan VIIPERHost processes and kill process tree on slow shutdown.
+    logs = []
+    with patch('proc_loopback.find_pids', return_value={'viiperhost.exe'}), \
+            patch.object(xds.subprocess, 'run') as mock_run, \
+            patch.object(xds.time, 'sleep'):
+        assert xds._cleanup_orphan_hosts(logs.append) is True
+        mock_run.assert_called_once()
+        assert '/IM' in mock_run.call_args.args[0] and 'VIIPERHost.exe' in mock_run.call_args.args[0]
+
+    vp = xds.VirtualDualSense()
+    fake_sock = Mock()
+    fake_proc = Mock(); fake_proc.pid = 42424; fake_proc.wait.side_effect = TimeoutError('hung')
+    vp.sock = fake_sock; vp.proc = fake_proc
+    with patch.object(xds, '_kill_process_tree') as mock_kill_tree:
+        vp.close()
+    fake_sock.shutdown.assert_called_once()
+    fake_sock.close.assert_called_once()
+    mock_kill_tree.assert_called_once_with(42424)
+    fake_proc.kill.assert_called_once()
+
+    # 3) Issue #11: smooth fade-out on partial PadSpeakerTap underrun & fade-in after backlog trim; HapticOut MAX_FRAMES=6720.
+    assert ds_audio.HapticOut.MAX_FRAMES == 6720
+    tap = PadSpeakerTap('real', lambda _m: None, threading.Event())
+    with tap.lock:
+        for _ in range(4):
+            tap.buf.append(np.full(480, 0.5, np.float32))
+        tap.n = 1920
+    _ = tap.pull(480); _ = tap.pull(480); _ = tap.pull(480)
+    with tap.lock:
+        tap.buf.clear()
+        tap.buf.append(np.full(200, 0.5, np.float32))
+        tap.n = 200
+    tail = tap.pull(480)
+    assert tap.underruns == 1 and not tap.primed
+    assert abs(float(tail[0]) - 0.5) < 1e-6 and abs(float(tail[199])) < 0.02 and float(np.max(np.abs(tail[200:]))) == 0.0
+    # Trim sets _need_fade so the resumed pull ramps cleanly from 0.
+    with tap.lock:
+        tap.buf.clear(); tap.n = 0
+        for _ in range(15):
+            tap.buf.append(np.full(480, 0.4, np.float32))
+        tap.n = 15 * 480
+        tap.primed = True
+    trimmed_out = tap.pull(480)
+    assert float(trimmed_out[0]) == 0.0 and float(trimmed_out[-1]) > 0.35
+
+    # 4) Issue #5: invalid default audio device (-1) gives clear LookupError, 0-ch loopbacks skipped.
+    fake_pa = Mock()
+    fake_pa.get_host_api_info_by_type.return_value = {'defaultOutputDevice': -1}
+    r_inv = app.Runner(dict(app.DEFAULTS), logs.append)
+    with patch.object(app, 'pa_new', return_value=fake_pa), patch.object(app, 'pa_end') as mock_end:
+        try:
+            r_inv._open_loopback()
+            raise AssertionError('expected LookupError')
+        except LookupError:
+            pass
+    mock_end.assert_called_once_with(fake_pa)
+
+    fake_pa2 = Mock()
+    fake_pa2.get_host_api_info_by_type.return_value = {'defaultOutputDevice': 0}
+    fake_pa2.get_device_info_by_index.return_value = {'name': 'Main'}
+    fake_pa2.get_loopback_device_info_generator.return_value = [{'name': 'Main [Loopback]', 'maxInputChannels': 0}]
+    with patch.object(app, 'pa_new', return_value=fake_pa2), patch.object(app, 'pa_end'):
+        try:
+            r_inv._open_loopback()
+            raise AssertionError('expected LookupError for 0-ch loopback')
+        except LookupError:
+            pass
+
+    # 5) Issue #4: HidHide timeout during --cloak-on falls back cleanly as IsolationUnavailable and clears receipt.
+    with TemporaryDirectory() as tmp:
+        iso = Isolation(logs.append)
+        iso.path = pathlib.Path(tmp) / 'isolation-restore.json'
+        with patch.object(iso, 'cli', pathlib.Path(__file__)), \
+                patch.object(iso, 'hh', side_effect=['--cloak-off', TimeoutError('HidHide timeout')]):
+            try:
+                iso.open(r'\\?\hid#vid_054c&pid_0ce6&mi_03#8&3af10df2&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}')
+                raise AssertionError('expected IsolationUnavailable')
+            except IsolationUnavailable:
+                pass
+        assert not iso.path.exists() and iso.receipt is None
+
+
 if __name__ == '__main__':
     test_scene_suppression()
     test_proc_loopback_multi_pid_and_stickiness()
@@ -1961,6 +2085,7 @@ if __name__ == '__main__':
     test_v2333_speaker_edge_and_manual_gain()
     test_v2334_dualsense_edge_buttons_and_layout()
     test_v2335_regressions()
+    test_v2336_github_issue_fixes()
     test_button_map()
     test_game_music_gate()
     test_silent_source_releases_audio_triggers()

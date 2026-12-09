@@ -194,7 +194,7 @@ class PadSpeakerTap(threading.Thread):
     def __init__(self, real_name, log, stop_ev):
         super().__init__(daemon=True)
         self.real_name = real_name; self.log = log; self.stop_ev = stop_ev
-        self.buf = collections.deque(); self.lock = threading.Lock(); self.n = 0; self.primed = False; self.underruns = 0
+        self.buf = collections.deque(); self.lock = threading.Lock(); self.n = 0; self.primed = False; self.underruns = 0; self._need_fade = False
         self.source = ''; self.peak = 0.0; self.last_sound = 0.0; self.error = None
 
     def sounding(self, within=1.0):
@@ -206,6 +206,7 @@ class PadSpeakerTap(threading.Thread):
             if self.n > 48000 * 0.12:                       # keep latency low: drop old audio
                 while self.n > 48000 * 0.04 and self.buf:
                     self.n -= len(self.buf.popleft())
+                self._need_fade = True
             fade = False
             if not self.primed:
                 if self.n < max(n, self.PRIME):
@@ -213,7 +214,17 @@ class PadSpeakerTap(threading.Thread):
                 self.primed = True; fade = True
             if self.n < n:                                  # ran dry: wait for a full cushion instead of
                 self.primed = False; self.underruns += 1     # chopping the sound into 10 ms pieces (it buzzes)
-                return np.zeros(n, np.float32)
+                if self.n <= 0:
+                    return np.zeros(n, np.float32)
+                out = np.zeros(n, np.float32)
+                tail = np.concatenate(list(self.buf)) if self.buf else np.zeros(0, np.float32)
+                self.buf.clear(); self.n = 0
+                avail = min(n, len(tail))
+                if avail > 0:
+                    out[:avail] = tail[:avail]
+                    k = min(avail, self.FADE)
+                    out[avail - k:avail] *= np.linspace(1.0, 0.0, k, dtype=np.float32)
+                return out
             parts = []; need = n
             while need:
                 b = self.buf[0]
@@ -222,8 +233,10 @@ class PadSpeakerTap(threading.Thread):
                 else:
                     parts.append(b[:need]); self.buf[0] = b[need:]; need = 0
             self.n -= n
+            do_fade = fade or self._need_fade
+            self._need_fade = False
         out = np.concatenate(parts)
-        if fade:
+        if do_fade:
             k = min(self.FADE, len(out))
             out = out.copy(); out[:k] *= np.linspace(0.0, 1.0, k, dtype=np.float32)
         return out

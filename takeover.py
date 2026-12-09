@@ -15,6 +15,7 @@ import pathlib
 import subprocess
 import sys
 import threading
+import time
 import numpy as np
 from haptic_dsp import RATE, HOP
 
@@ -263,11 +264,13 @@ class Isolation:
         # Every command we send is idempotent (hide/unhide/reg/unreg/cloak), so a retry is safe.
         for attempt in range(4):
             try:
-                r = subprocess.run([str(self.cli), *args], capture_output=True, creationflags=NOWIN, timeout=6, stdin=subprocess.DEVNULL)
+                r = subprocess.run([str(self.cli), *args], capture_output=True, creationflags=NOWIN,
+                                   timeout=6 if attempt < 2 else 8, stdin=subprocess.DEVNULL)
                 break
             except subprocess.TimeoutExpired:
                 if attempt == 3:
-                    raise TimeoutError('HidHide 命令没有响应：' + ', '.join(arg for arg in args if arg.startswith('--')))
+                    raise TimeoutError('HidHide 命令没有响应（建议重启电脑或在「系统」页重新安装依赖）：' + ', '.join(arg for arg in args if arg.startswith('--')))
+                time.sleep(0.3)
         out = _decode_cli(r.stdout); err = _decode_cli(r.stderr)
         if r.returncode:
             raise RuntimeError('HidHide 命令失败：' + (err or out).strip()[:200])
@@ -315,7 +318,12 @@ class Isolation:
             args += ['--app-reg', a]
         for d in own:
             args += ['--dev-hide', d]
-        self.hh(*args, '--cloak-on')
+        try:
+            self.hh(*args, '--cloak-on')
+        except TimeoutError as exc:
+            self.path.unlink(missing_ok=True)
+            self.receipt = None
+            raise IsolationUnavailable(str(exc)) from exc
         self.log(f'已对游戏隐藏真手柄（{len(own)} 个接口）')
 
     def restore_receipt(self, rc):

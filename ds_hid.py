@@ -7,6 +7,7 @@ Effect 0x26 = vibration: zone mask, 3-bit amplitude per zone, frequency byte 9.
 Effect 0x21 = feedback (resistance): zone mask, 3-bit strength per zone.
 Effect 0x05 = off.
 """
+import ctypes
 import threading
 import time
 import hid
@@ -58,10 +59,39 @@ def is_bluetooth(path):
     return b'00001124' in path.lower()                   # the Bluetooth HID service id
 
 
+def is_virtual_hid(path):
+    """Return True when `path` belongs to a virtual USBIP/VHCI controller rather than physical hardware."""
+    try:
+        from takeover import instance_path
+        inst = instance_path(path)
+        if not inst:
+            return False
+        cfg = ctypes.windll.cfgmgr32
+        dn = ctypes.c_uint32()
+        if cfg.CM_Locate_DevNodeW(ctypes.byref(dn), ctypes.c_wchar_p(inst), 0) != 0:
+            return False
+        for _ in range(6):
+            par = ctypes.c_uint32()
+            if cfg.CM_Get_Parent(ctypes.byref(par), dn, 0) != 0:
+                break
+            buf = ctypes.create_unicode_buffer(512)
+            if cfg.CM_Get_Device_IDW(par, buf, 512, 0) != 0:
+                break
+            up = buf.value.upper()
+            if up.startswith('ROOT\\') or 'USBIP' in up or 'VHCI' in up:
+                return True
+            dn = par
+    except Exception:
+        return False
+    return False
+
+
 def _rank(d):
     '''Which HID entry is the pad: lower is better, None = not the pad. Receivers can split the interface into
     several collections (a vendor channel next to the gamepad) or use another interface number.'''
     if d['product_id'] not in PIDS:
+        return None
+    if is_virtual_hid(d.get('path')):
         return None
     if is_bluetooth(d.get('path')):
         return 9                                         # only if nothing else is connected
@@ -259,25 +289,35 @@ class DualSenseHID:
     def _reopen_reader(self):
         with self.lock:
             self.dev.close()
-        for _ in range(12):
+        for attempt in range(35):
             if self.reader_stop.wait(0.2):
                 return False
-            candidate = hid.device()
-            try:
-                candidate.open_path(self.path)
-                candidate.set_nonblocking(False)
-                candidate.read(64, 20)
-                with self.lock:
-                    if self.reader_stop.is_set():
-                        candidate.close()
-                        return False
-                    self.dev = candidate
-                    self.last = (None, None)
-                    self.last_write = 0.0
-                    self.reopen_count += 1
-                return True
-            except (OSError, ValueError):
-                candidate.close()
+            paths = [self.path]
+            if attempt >= 8:
+                try:
+                    cand_path, cand_pid = find_path()
+                    if cand_path and cand_pid == self.pid and cand_path != self.path:
+                        paths.append(cand_path)
+                except Exception:
+                    pass
+            for cand_path in paths:
+                candidate = hid.device()
+                try:
+                    candidate.open_path(cand_path)
+                    candidate.set_nonblocking(False)
+                    candidate.read(64, 20)
+                    with self.lock:
+                        if self.reader_stop.is_set():
+                            candidate.close()
+                            return False
+                        self.dev = candidate
+                        self.path = cand_path
+                        self.last = (None, None)
+                        self.last_write = 0.0
+                        self.reopen_count += 1
+                    return True
+                except (OSError, ValueError):
+                    candidate.close()
         return False
 
     def poll_input(self, on_report=None):

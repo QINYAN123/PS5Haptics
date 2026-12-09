@@ -109,6 +109,31 @@ def host_command():
     return [sys.executable, str(pathlib.Path(__file__).resolve().parent / 'viiper_host' / 'viiper_host.py')]
 
 
+def _kill_process_tree(pid):
+    try:
+        subprocess.run(['taskkill', '/F', '/T', '/PID', str(int(pid))],
+                       capture_output=True, creationflags=0x08000000, timeout=5)
+    except Exception:
+        pass
+
+
+def _cleanup_orphan_hosts(log):
+    try:
+        from proc_loopback import find_pids
+        if 'viiperhost.exe' not in find_pids('viiperhost.exe'):
+            return False
+    except Exception:
+        return False
+    try:
+        subprocess.run(['taskkill', '/F', '/T', '/IM', 'VIIPERHost.exe'],
+                       capture_output=True, creationflags=0x08000000, timeout=5)
+    except Exception:
+        pass
+    log('检测到残留的虚拟手柄宿主程序，已自动清理。')
+    time.sleep(0.35)
+    return True
+
+
 class VirtualDualSense:
     def __init__(self, log=print):
         self.log = log
@@ -197,7 +222,10 @@ class VirtualDualSense:
                 env['PATH'] = str(exe.parent) + os.pathsep + env.get('PATH', '')
         except Exception:
             pass
-        self.proc = subprocess.Popen(host_command() + [str(os.getpid())], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        cmd = host_command()
+        if pathlib.Path(cmd[0]).name.lower() == 'viiperhost.exe':
+            _cleanup_orphan_hosts(self.log)
+        self.proc = subprocess.Popen(cmd + [str(os.getpid())], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                      stdin=subprocess.DEVNULL, creationflags=0x08000000, cwd=str(ROOT), env=env)
         line = self.proc.stdout.readline().decode('ascii', 'replace').split()
         if len(line) != 2 or line[0] != 'PORT':
@@ -291,6 +319,10 @@ class VirtualDualSense:
     def close(self):
         try:
             if self.sock is not None:
+                try:
+                    self.sock.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
                 self.sock.close()                  # the host removes the device and exits
         except Exception:
             pass
@@ -299,5 +331,6 @@ class VirtualDualSense:
             try:
                 self.proc.wait(5)
             except Exception:
+                _kill_process_tree(self.proc.pid)
                 self.proc.kill()
             self.proc = None
