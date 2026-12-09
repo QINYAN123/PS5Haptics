@@ -21,14 +21,15 @@ NEUTRAL_INPUT = bytes([1, 128, 128, 128, 128, 0, 0, 0, 8] + [0] * 24 + [0x80, 0,
 
 
 def speaker_hw_defaults(pid):
-    """Conservative hardware (speaker_volume, preamp_gain) per controller PID.
+    """Hardware (speaker_volume, preamp_gain) per controller PID.
 
-    DualSense Edge (0x0DF2) has a noticeably hotter internal speaker amp than standard DualSense;
-    lowering both firmware speaker volume and preamp leaves analog headroom to stop transient pops.
+    DualSense firmware speaker_volume maps ~0x3D (mute)..0x64 (full), with preamp default 4 on
+    standard DualSense. DualSense Edge (0x0DF2) has a hotter internal speaker amp, so keeping
+    full DAC volume (0x64) with 1-step lower preamp (3) retains full audibility without amp clipping.
     """
     if pid == PID_EDGE:
-        return 0x4A, 1
-    return 0x56, 2
+        return 0x64, 3
+    return 0x64, 4
 
 
 def battery_status(r):

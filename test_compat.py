@@ -1199,18 +1199,18 @@ def test_v2330_speaker_stability():
     s1, _ = rs_short.process(np.array([0.25], np.float32), np.array([0.25], np.float32), 2.0)
     assert len(s1) <= 1
 
-    # 2) Bidirectional drift_speed controller pulls back < 20 ms, speeds up > 40 ms, and snaps cleanly in deadband.
+    # 2) Bidirectional drift_speed controller pulls back < 15 ms, speeds up > 35 ms, and snaps cleanly in deadband.
     s = 1.0
     for _ in range(100):
-        s = app.drift_speed(0.005, s, has_ring=True)
-    assert 0.984 <= s <= 0.990, s
-    assert app.drift_speed(0.005, 1.0, has_ring=False) == 1.0
+        s = app.drift_speed(0.002, s, has_ring=True)
+    assert 0.984 <= s <= 0.992, s
+    assert app.drift_speed(0.002, 1.0, has_ring=False) == 1.0
     for _ in range(100):
         s = app.drift_speed(0.070, s, has_ring=True)
     assert 1.010 <= s <= 1.026, s
     s = 1.002
     for _ in range(60):
-        s = app.drift_speed(0.030, s, has_ring=True)
+        s = app.drift_speed(0.025, s, has_ring=True)
     assert s == 1.0, s
 
     # 3) Runner in 原生透传 does NOT spam hid.enable_speaker every 5 s, but re-asserts on HID reopen.
@@ -1819,6 +1819,136 @@ def test_v2334_dualsense_edge_buttons_and_layout():
     root.destroy()
 
 
+def test_v2335_regressions():
+    import threading
+    from unittest.mock import patch
+    import numpy as np
+    import ds_audio
+    import pad_input as PI
+    import ps5_haptics_app as app
+    from ds_hid import PID_DUALSENSE, PID_EDGE, effect_feedback, speaker_hw_defaults
+    from speaker_safety import SpeakerSafety
+    import i18n
+    import ui_scifi
+
+    neutral = bytearray(64)
+    neutral[0], neutral[8] = 1, 8
+    neutral[1:5] = bytes([128] * 4)
+
+    def make_report(r5=0, r6=0, r8=8, r9=0, r10=0):
+        b = bytearray(neutral)
+        b[5], b[6], b[8], b[9], b[10] = r5, r6, r8, r9, r10
+        return bytes(b)
+
+    # 1) Regression guard: binding a macro dict on ANY button/trigger/Edge key or chord must never raise
+    # "unhashable type: 'dict'" in apply(), trigger_effects(), active_key_targets(), or UI sync.
+    macro_save = {'type': 'macro', 'name': '快速保存', 'repeat': False,
+                  'steps': [{'keys': ['key:F5'], 'hold_ms': 40, 'wait_ms': 10}]}
+    macro_combo = {'type': 'macro', 'name': 'TurboX', 'repeat': True,
+                   'steps': [{'keys': ['cross'], 'hold_ms': 25, 'wait_ms': 25}]}
+    bm = PI.ButtonMap({
+        'fn_l': macro_save,
+        'back_r': macro_combo,
+        'R1': macro_save,
+        'L2': macro_save,
+        'R2': macro_combo,
+        'back_l+R1': macro_save,
+    })
+    rep_idle = make_report()
+    assert bm.apply(rep_idle) == rep_idle[:10] + bm.apply(rep_idle)[10:]  # unpressed never crashes
+    assert bm.trigger_effects(effect_feedback(5), effect_feedback(6), off=None) == (None, None)
+    assert bm.active_key_targets(rep_idle) == set()
+    assert bm.active_macro_triggers(rep_idle) == {}
+
+    rep_fnl = make_report(r10=0x10)
+    out_fnl = bm.apply(rep_fnl)
+    assert (out_fnl[10] & 0x10) == 0
+    assert bm.active_macro_triggers(rep_fnl) == {'fn_l': macro_save}
+
+    rep_l2 = make_report(r5=255, r9=0x04)
+    out_l2 = bm.apply(rep_l2)
+    assert out_l2[5] == 0 and (out_l2[9] & 0x04) == 0
+    assert bm.active_macro_triggers(rep_l2) == {'L2': macro_save}
+
+    rep_chord = make_report(r9=0x02, r10=0x40)
+    out_chord = bm.apply(rep_chord)
+    assert (out_chord[9] & 0x02) == 0 and (out_chord[10] & 0x40) == 0
+    assert bm.active_macro_triggers(rep_chord) == {'back_l+R1': macro_save}
+
+    # 2) Regression guard: speaker hardware defaults & manual gain range/default (up to 8.0x).
+    assert speaker_hw_defaults(PID_DUALSENSE) == (0x64, 4)
+    assert speaker_hw_defaults(PID_EDGE) == (0x64, 3)
+    assert SpeakerSafety(edge=False).ceiling == 0.76
+    assert SpeakerSafety(edge=True).ceiling == 0.68
+    assert SpeakerSafety(headset=True).ceiling == 0.95
+    assert app.DEFAULTS['speaker_gain'] == 1.5
+
+    # Check UI builds cleanly across all 4 languages with macro bound on fn_l and speaker_gain=8.0.
+    orig_lang = i18n.LANG
+    try:
+        for lang in ('zh', 'en', 'ja', 'ko'):
+            i18n.set_lang(lang)
+            root = ui_scifi.run_ui(
+                dict(app.DEFAULTS, pad_layout='PS5 精英', speaker_gain=8.0, button_map={'fn_l': macro_save}),
+                ui_scifi.DemoRunner, lambda _c: None, lambda: '', None,
+            )
+            root._show('设置')
+            root._show('按键映射')
+            root._hooks['map_state']['sync_editor']('fn_l')
+            root._hooks['map_state']['refresh_ui']()
+            root.update_idletasks()
+            root.destroy()
+    finally:
+        i18n.set_lang(orig_lang)
+
+    # 3) Regression guard: find_dualsense_output excludes virtual USBIP endpoints and picks physical/Edge.
+    class FakePA:
+        def __init__(self, devs):
+            self._devs = devs
+        def get_host_api_info_by_type(self, _t):
+            return {'index': 1}
+        def get_device_count(self):
+            return len(self._devs)
+        def get_device_info_by_index(self, i):
+            return self._devs[i]
+
+    fake_devs = [
+        {'index': 0, 'hostApi': 1, 'isLoopbackDevice': False, 'maxOutputChannels': 4, 'name': '扬声器 (9- DualSense Wireless Controller)'},
+        {'index': 1, 'hostApi': 1, 'isLoopbackDevice': False, 'maxOutputChannels': 4, 'name': '扬声器 (15- DualSense Wireless Controller)'},
+        {'index': 2, 'hostApi': 1, 'isLoopbackDevice': False, 'maxOutputChannels': 4, 'name': '扬声器 (16- DualSense Edge Wireless Controller)'},
+    ]
+    fake_flags = {
+        '扬声器 (9- DualSense Wireless Controller)': (True, False),
+        '扬声器 (15- DualSense Wireless Controller)': (False, False),
+        '扬声器 (16- DualSense Edge Wireless Controller)': (False, True),
+    }
+    with patch.object(ds_audio, '_dualsense_endpoint_flags', return_value=fake_flags):
+        picked_std = ds_audio.find_dualsense_output(FakePA(fake_devs), prefer_edge=False)
+        assert picked_std['name'] == '扬声器 (15- DualSense Wireless Controller)', picked_std
+        picked_edge = ds_audio.find_dualsense_output(FakePA(fake_devs), prefer_edge=True)
+        assert picked_edge['name'] == '扬声器 (16- DualSense Edge Wireless Controller)', picked_edge
+        # If ONLY virtual endpoints exist, find_dualsense_output returns None rather than binding virtual sink!
+        assert ds_audio.find_dualsense_output(FakePA([fake_devs[0]])) is None
+
+    # 4) Regression guard: HapticOut primes within 2 * HOP (960 frames) so short grip bursts are not dropped.
+    out = ds_audio.HapticOut.__new__(ds_audio.HapticOut)
+    out.lock = threading.Lock(); out.xruns = 0; out.overruns = 0; out.failure = None
+    out.stream = None; out._use_ring = True; out.edge = False
+    out.speaker_safety = SpeakerSafety()
+    out._buf = np.zeros((ds_audio.HapticOut.RING_CAPACITY, 4), np.float32)
+    out._rpos = out._wpos = out._count = 0; out._primed = False; out._last_spk = 0.0
+    out._last_cb = time.monotonic()
+    t = np.arange(480) / 48000.0
+    wl = (0.8 * np.sin(2 * np.pi * 80 * t)).astype(np.float32)
+    wr = (0.7 * np.sin(2 * np.pi * 100 * t)).astype(np.float32)
+    out.feed(wl, wr)
+    out.feed(wl, wr)
+    pulled = out._pull_frames(480)
+    assert out._primed is True
+    assert float(np.max(np.abs(pulled[:, 2]))) > 0.7
+    assert float(np.max(np.abs(pulled[:, 3]))) > 0.6
+
+
 if __name__ == '__main__':
     test_scene_suppression()
     test_proc_loopback_multi_pid_and_stickiness()
@@ -1830,6 +1960,7 @@ if __name__ == '__main__':
     test_v2332_free_button_mapping_and_key_output()
     test_v2333_speaker_edge_and_manual_gain()
     test_v2334_dualsense_edge_buttons_and_layout()
+    test_v2335_regressions()
     test_button_map()
     test_game_music_gate()
     test_silent_source_releases_audio_triggers()

@@ -733,7 +733,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         'skip_center': tk.BooleanVar(value=cfg['skip_center']), 'foreground_exe': tk.StringVar(value=cfg['foreground_exe']),
         'mode': tk.StringVar(value=cfg['mode']), 'fusion': tk.StringVar(value=FUSION_ALIAS.get(cfg['fusion'], cfg['fusion'])),
         'rumble_gain': tk.DoubleVar(value=cfg['rumble_gain'] * 100), 'speaker_mode': tk.StringVar(value={'仅大招/特殊技': '仅关键事件', '智能增强': '全部游戏声音'}.get(cfg['speaker_mode'], cfg['speaker_mode'])),
-        'speaker_volume': tk.DoubleVar(value=cfg['speaker_volume'] * 100), 'speaker_gain': tk.DoubleVar(value=cfg.get('speaker_gain', 1.0) * 100),
+        'speaker_volume': tk.DoubleVar(value=cfg['speaker_volume'] * 100), 'speaker_gain': tk.DoubleVar(value=cfg.get('speaker_gain', 1.5) * 100),
         'record_native': tk.BooleanVar(value=cfg.get('record_native', True)),
         'event_fx': tk.BooleanVar(value=cfg.get('event_fx', True)), 'ww_vision': tk.BooleanVar(value=cfg.get('ww_vision', True)),
         'ww_skill_icons': tk.BooleanVar(value=cfg.get('ww_skill_icons', False)),
@@ -754,11 +754,11 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
                     else tk.IntVar(value=v) if isinstance(v, int) else tk.StringVar(value=v)) for k, v in vals.items()}
     SCENE_DEF = {
         '游戏': dict(mode='原生透传', fusion='叠加', trigger_mode='自动', custom_fusion='叠加', custom_trigger_mode='叠加', custom_speaker_mode='全部游戏声', grip_profile='均衡', trigger_profile='均衡冲击', grip_gain=1.0, trigger_gain=1.0,
-                   rumble_gain=1.0, speaker_mode='特殊事件', speaker_eq='原味', speaker_volume=0.6, speaker_gain=1.0, capture='自动', skip_center=True, button_haptics=False, trigger_haptics=False, stick_haptics=False, touch_haptics=False, button_gain=1.0, speaker_output='扬声器', grip_left_gain=1.0, grip_right_gain=1.0, trigger_left_gain=1.0, trigger_right_gain=1.0),
+                   rumble_gain=1.0, speaker_mode='特殊事件', speaker_eq='原味', speaker_volume=0.6, speaker_gain=1.5, capture='自动', skip_center=True, button_haptics=False, trigger_haptics=False, stick_haptics=False, touch_haptics=False, button_gain=1.0, speaker_output='扬声器', grip_left_gain=1.0, grip_right_gain=1.0, trigger_left_gain=1.0, trigger_right_gain=1.0),
         '影院': dict(mode='普通', fusion='叠加', trigger_mode='自动', grip_profile='均衡', trigger_profile='均衡冲击', grip_gain=1.0, trigger_gain=0.8,
-                   rumble_gain=1.0, speaker_mode='全部游戏声', speaker_eq='原味', speaker_volume=0.7, speaker_gain=1.0, capture='自动', skip_center=True, button_haptics=False, trigger_haptics=False, stick_haptics=False, touch_haptics=False, button_gain=1.0, speaker_output='扬声器', grip_left_gain=1.0, grip_right_gain=1.0, trigger_left_gain=1.0, trigger_right_gain=1.0),
+                   rumble_gain=1.0, speaker_mode='全部游戏声', speaker_eq='原味', speaker_volume=0.7, speaker_gain=1.5, capture='自动', skip_center=True, button_haptics=False, trigger_haptics=False, stick_haptics=False, touch_haptics=False, button_gain=1.0, speaker_output='扬声器', grip_left_gain=1.0, grip_right_gain=1.0, trigger_left_gain=1.0, trigger_right_gain=1.0),
         '音乐': dict(mode='普通', fusion='叠加', trigger_mode='自动', grip_profile='均衡', trigger_profile='均衡冲击', grip_gain=1.0, trigger_gain=1.0,
-                   rumble_gain=1.0, speaker_mode='全部游戏声', speaker_eq='原味', speaker_volume=0.6, speaker_gain=1.0, capture='自动', skip_center=False, button_haptics=False, trigger_haptics=False, stick_haptics=False, touch_haptics=False, button_gain=1.0, speaker_output='扬声器', grip_left_gain=1.0, grip_right_gain=1.0, trigger_left_gain=1.0, trigger_right_gain=1.0),
+                   rumble_gain=1.0, speaker_mode='全部游戏声', speaker_eq='原味', speaker_volume=0.6, speaker_gain=1.5, capture='自动', skip_center=False, button_haptics=False, trigger_haptics=False, stick_haptics=False, touch_haptics=False, button_gain=1.0, speaker_output='扬声器', grip_left_gain=1.0, grip_right_gain=1.0, trigger_left_gain=1.0, trigger_right_gain=1.0),
     }
     import trigger_presets as TP
     for sc, defaults in SCENE_DEF.items():
@@ -1703,12 +1703,12 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         tk.Label(fr, text='输出到', bg=PANEL, fg=TEXT, font=(ZH, 10), width=6 if i18n.LANG == 'zh' else 10, anchor='w').pack(side='left')
         Segmented(fr, sv['speaker_output'], ('扬声器', '耳机孔'), cell=124, color=BLUE, rec='扬声器').pack(side='left')
         Slider(pnl.body, '扬声器音量', sv['speaker_volume'], 0, 100, color=BLUE).pack(fill='x', pady=(px(8), 0))
-        Slider(pnl.body, '音量增益', sv['speaker_gain'], 50, 400, color=BLUE, step=10,
-               hint='默认 1.0x 原声直出；偏小再调高，爆音可调低', fmt=lambda v: f'{v / 100:.1f}x').pack(fill='x', pady=(px(4), 0))
+        Slider(pnl.body, '音量增益', sv['speaker_gain'], 50, 800, color=BLUE, step=10,
+               hint='默认 1.5x；偏小可调高（最高 8.0x），偏大或爆音可调低', fmt=lambda v: f'{v / 100:.1f}x').pack(fill='x', pady=(px(4), 0))
         tk.Label(pnl.body, justify='left', anchor='w', bg=PANEL, fg=DIM, font=(ZH, 9), wraplength=px(900), text=(
             '已取消人工 EQ 和锁死高倍自动增益，直接输出原生手柄扬声器声音，并针对普通版与 Edge 精英手柄分别做硬件安全限幅防爆音。\n'
             '全部游戏声：播放完整游戏声音；特殊事件：在原生透传下优先播放游戏自带的手柄扬声器音效，没用手柄扬声器的游戏会自动放全部游戏声。\n'
-            '音量增益：默认 1.0x 原声直出，遇到偏小的游戏可手动调高（最高 4.0x），发现爆音可调低至 0.5x–1.0x。手柄插了耳机时从耳机出声。')).pack(fill='x', pady=(px(8), 0))
+            '音量增益：默认 1.5x，遇到偏小的游戏可手动调高（最高 8.0x），发现爆音可调低至 0.5x–1.0x。手柄插了耳机时从耳机出声。')).pack(fill='x', pady=(px(8), 0))
         pnl = Panel(f, '操作触感', 'CONTROLS', accent=GREEN); pnl.pack(fill='x', pady=(0, px(10)))
         grid = tk.Frame(pnl.body, bg=PANEL); grid.pack(fill='x')
         for i, (text, key, sub_text) in enumerate((('按键', 'button_haptics', '按下和松开时，对应一侧的握把轻点一下'),
@@ -2379,7 +2379,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
                 macro_repeat.set(dst['repeat'])
                 macro_name.set(dst['name'])
                 refresh_macro_list()
-            elif dst in TARGET_BUTTONS:
+            elif isinstance(dst, str) and dst in TARGET_BUTTONS:
                 tab_var.set('手柄按键')
 
         def sync_layout(force=False):
@@ -3001,7 +3001,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
                                f"{'（游戏没用手柄扬声器，自动全部游戏声）' if cfg.get('speaker_mode') == '特殊事件' and s.get('spk_eff') == '全部游戏声' else ''}  ·  电平 {'▮' * int(min(1, spv) * 12):<12} {spv:.2f}  ·  延迟 {s.get('lag_ms', 0)} ms  ·  断流 {s.get('xruns', 0)}") if run else '—',
                              CYAN if spv > 0.02 else DIM)
             scn = cfg.get('scene', '游戏') if run else V['scene'].get()
-            gain_v = cfg.get('speaker_gain', 1.0) if run else SC('speaker_gain') / 100
+            gain_v = cfg.get('speaker_gain', 1.5) if run else SC('speaker_gain') / 100
             info['场景'].set(f"{scn}  ·  扬声器 {cfg.get('speaker_mode', '') if run else SC('speaker_mode')}"
                              f"（{gain_v:.1f}x）", CYAN)
             info['游戏专属'].set(s.get('profile') or '无（通用）', GREEN if s.get('profile') else DIM)

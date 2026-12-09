@@ -16,7 +16,7 @@ import numpy as np
 import pyaudiowpatch as pa
 from scipy.signal import butter
 from ds_audio import HapticOut, RATE, pa_new, pa_end, pa_open, rescan, close_stream
-from ds_hid import DualSenseHID, PID_EDGE, effect_vibration, effect_off, effect_zones
+from ds_hid import DualSenseHID, PID_EDGE, find_path, effect_vibration, effect_off, effect_zones
 import trigger_presets
 from selfcheck import TL_KEYS
 from haptic_dsp import FastSOS, HapticEngine, HOP, GRIP_PROFILES, TRIGGER_PROFILES, RawSpeaker, SPEAKER_MODES, SPEAKER_MODE_ALIAS, HAPTIC_STYLES
@@ -34,9 +34,10 @@ from ww_rules import STATE_TRIGGERS
 
 ROOT = pathlib.Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else pathlib.Path(__file__).resolve().parent
 CONFIG = ROOT / 'config.json'
+NATIVE_SPK_BASE = 2.5
 DEFAULTS = {'grip_profile': '均衡', 'trigger_profile': '均衡冲击', 'grip_gain': 1.0, 'trigger_gain': 1.0,
             'skip_center': True, 'foreground_exe': '', 'source_hint': '',
-            'mode': '原生透传', 'fusion': '叠加', 'trigger_mode': '自动', 'rumble_gain': 1.0, 'speaker_mode': '特殊事件', 'speaker_eq': '原味', 'speaker_volume': 0.8, 'speaker_gain': 1.0, 'haptic_style': '游戏', 'pbz_fx': True, 'ww_fx': True, 'ww_enabled': True,
+            'mode': '原生透传', 'fusion': '叠加', 'trigger_mode': '自动', 'rumble_gain': 1.0, 'speaker_mode': '特殊事件', 'speaker_eq': '原味', 'speaker_volume': 0.8, 'speaker_gain': 1.5, 'haptic_style': '游戏', 'pbz_fx': True, 'ww_fx': True, 'ww_enabled': True,
             'cinema_rumble': 1.0, 'cinema_kick': 1.0, 'cinema_trigger': 1.0, 'music_kick': 1.0, 'music_tick': 1.0, 'music_trigger': 1.0, 'record_native': True, 'event_fx': True,
             'trigger_press_gate': True, 'ps_screenshot': False, 'ps_screenshot_mode': SHOT_DEFAULT_MODE, 'pad_layout': '自动识别',
             **trigger_presets.scene_defaults(), 'user_games': [],
@@ -242,11 +243,11 @@ class Resampler:
 
 
 def drift_speed(total_buf, prev_speed=1.0, has_ring=True):
-    """Smooth bidirectional clock-drift compensation targeting ~30 ms total buffering."""
-    if total_buf > 0.040:
-        target = 1.0 + min(0.025, (total_buf - 0.040) * 0.5)
-    elif has_ring and total_buf < 0.020:
-        target = 1.0 - min(0.015, (0.020 - total_buf) * 0.8)
+    """Smooth bidirectional clock-drift compensation targeting ~25 ms total buffering."""
+    if total_buf > 0.035:
+        target = 1.0 + min(0.025, (total_buf - 0.035) * 0.5)
+    elif has_ring and total_buf < 0.015:
+        target = 1.0 - min(0.015, (0.015 - total_buf) * 0.8)
     else:
         target = 1.0
     speed = prev_speed + (target - prev_speed) * 0.05
@@ -448,7 +449,7 @@ class Runner:
             pa_end(p)
             raise
 
-    def _open_audio(self, hint_override=None, output_name=None):
+    def _open_audio(self, hint_override=None, output_name=None, prefer_edge=None):
         for attempt in range(6):
             if self.stop_ev.is_set():
                 raise RuntimeError('已取消')
@@ -462,7 +463,7 @@ class Runner:
                 else:
                     p, src, stream = self._open_loopback(hint_override)
                 stage = '手柄音频输出'
-                out = HapticOut(p, output_name)
+                out = HapticOut(p, output_name, edge=True) if prefer_edge else HapticOut(p, output_name)
                 return p, src, stream, out
             except PermissionError:
                 raise
@@ -509,7 +510,12 @@ class Runner:
         shot_click = threading.Event()
         ps_shot = PSScreenshot(self.log, on_trigger=shot_click.set)
         try:
-            p, src, stream, out = self._open_audio()
+            try:
+                _pad_pid = find_path()[1]
+            except Exception:
+                _pad_pid = None
+            prefer_edge = (_pad_pid == PID_EDGE) if _pad_pid is not None else None
+            p, src, stream, out = self._open_audio(prefer_edge=prefer_edge)
             ch = src['maxInputChannels']; rate = int(src['defaultSampleRate'])
             self.stats['source'] = f"{src['name']}  {ch}声道 {rate}Hz"
             hid = DualSenseHID()                        # open the REAL pad before any virtual one exists
@@ -618,7 +624,7 @@ class Runner:
                 finally:
                     pad_probe_busy = False
             rum = RumbleCoil(); clicks = ButtonClicks(); vol = self.cfg.get('speaker_volume', 0.6)
-            spk_gain = max(0.1, min(4.0, float(self.cfg.get('speaker_gain', 1.0))))
+            spk_gain = max(0.1, min(8.0, float(self.cfg.get('speaker_gain', 1.5))))
             spk_mode = SPEAKER_MODE_ALIAS.get(self.cfg.get('speaker_mode', '全部游戏声'), self.cfg.get('speaker_mode', '全部游戏声'))
             spk_eq = self.cfg.get('speaker_eq', '原味')
             spk = RawSpeaker() if spk_mode != '关闭' else None
@@ -735,12 +741,12 @@ class Runner:
                     out.close(); out = None
                     pa_end(p); p = None
                     try:
-                        p, src, stream, out = self._open_audio(output_name=real_out)
+                        p, src, stream, out = self._open_audio(output_name=real_out, prefer_edge=getattr(hid, 'is_edge', False))
                     except (RuntimeError, PermissionError) as exc:
                         if not default_changed or capture_changed or self.capture_locked or self.stop_ev.is_set():
                             raise
                         self.log(str(exc) + ' 尝试恢复原来的声音设备。')
-                        p, src, stream, out = self._open_audio(previous, real_out)
+                        p, src, stream, out = self._open_audio(previous, real_out, prefer_edge=getattr(hid, 'is_edge', False))
                     ch = src['maxInputChannels']; rate = int(src['defaultSampleRate'])
                     self.stats['source'] = ep_source = f"{src['name']}  {ch}声道 {rate}Hz"
                     while not self.q.empty():
@@ -839,7 +845,9 @@ class Runner:
                         k_end = min(len(pend_l), 48)
                         ramp = np.linspace(1.0, 0.0, k_end, dtype=np.float32)
                         pend_l[-k_end:] *= ramp; pend_r[-k_end:] *= ramp
-                    z = np.zeros(2 * HOP, np.float32)
+                    need_prime = use_ring and out.buffered_frames() < getattr(out, 'PRIME_FRAMES', 2 * HOP)
+                    pad_hops = 3 if need_prime else 2
+                    z = np.zeros(pad_hops * HOP, np.float32)
                     pend_l = np.concatenate([pend_l, z]); pend_r = np.concatenate([pend_r, z])
                 else:
                     continue
@@ -879,7 +887,7 @@ class Runner:
                         live_seen = self.live_ver
                         suppress_background = suppression_enabled(self.base)
                         vol = self.cfg.get('speaker_volume', 0.6)
-                        spk_gain = max(0.1, min(4.0, float(self.cfg.get('speaker_gain', 1.0))))
+                        spk_gain = max(0.1, min(8.0, float(self.cfg.get('speaker_gain', 1.5))))
                         spk_mode = SPEAKER_MODE_ALIAS.get(self.cfg.get('speaker_mode', '全部游戏声'), self.cfg.get('speaker_mode', '全部游戏声'))
                         spk_eq = self.cfg.get('speaker_eq', '原味'); spk_assert = 0.0   # output path applies at once
                         if self.pad_filter is not None:
@@ -1168,9 +1176,9 @@ class Runner:
                         if spk_eff == '全部游戏声':
                             sp = spk.render(None, vol, spk_gain)
                         elif spk_eff == '游戏原生':
-                            sp = (gsp * vol * spk_gain).astype(np.float32) if gsp is not None else None
+                            sp = (gsp * vol * spk_gain * NATIVE_SPK_BASE).astype(np.float32) if gsp is not None else None
                         if gsp is not None:
-                            g_out_pk = max(g_out_pk, float(np.max(np.abs(gsp))) * vol * spk_gain)
+                            g_out_pk = max(g_out_pk, float(np.max(np.abs(gsp))) * vol * spk_gain * NATIVE_SPK_BASE)
                         ev_on = fx is not None and fx.speaker_on() and spk_eff == '特殊事件'
                         if ev_on or spk_mix:                       # 特殊事件: native game audio directly with user manual gain
                             se = spk.render(None, vol, spk_gain)

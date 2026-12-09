@@ -4,6 +4,7 @@ DualSense (USB) exposes a 4-channel 48 kHz render endpoint: ch1/ch2 = speaker/he
 ch3/ch4 = left/right grip voice-coil actuators. Writing waveforms to ch3/ch4 plays them
 on the actuators (wired only).
 """
+import ctypes
 import threading
 import time
 import numpy as np
@@ -72,17 +73,75 @@ def _wasapi(p):
     return p.get_host_api_info_by_type(pa.paWASAPI)
 
 
-def find_dualsense_output(p, name=None):
+def _dualsense_endpoint_flags():
+    """Return {endpoint_name: (is_virtual_usbip, is_edge)} via Windows PnP parent device chain."""
+    flags = {}
+    try:
+        import comtypes
+        from ctypes import byref, create_unicode_buffer, c_uint32, c_wchar_p
+        from pad_speaker import render_endpoints
+        try:
+            comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+        except OSError:
+            pass
+        cfg = ctypes.windll.cfgmgr32
+        for ep_name, dev in render_endpoints():
+            if 'DualSense' not in ep_name:
+                continue
+            try:
+                dev_id = dev.GetId()
+            except Exception:
+                continue
+            inst_id = f'SWD\\MMDEVAPI\\{dev_id}'
+            chain = [inst_id]
+            dn = c_uint32()
+            if cfg.CM_Locate_DevNodeW(byref(dn), c_wchar_p(inst_id), 0) == 0:
+                for _ in range(6):
+                    par = c_uint32()
+                    if cfg.CM_Get_Parent(byref(par), dn, 0) != 0:
+                        break
+                    buf = create_unicode_buffer(512)
+                    if cfg.CM_Get_Device_IDW(par, buf, 512, 0) != 0:
+                        break
+                    chain.append(buf.value)
+                    dn = par
+            up = [s.upper() for s in chain]
+            is_virtual = any(s.startswith('ROOT\\') or 'USBIP' in s or 'VHCI' in s for s in up)
+            is_edge = ('edge' in ep_name.lower()) or any('PID_0DF2' in s for s in up)
+            flags[ep_name] = (is_virtual, is_edge)
+    except Exception:
+        return {}
+    return flags
+
+
+def find_dualsense_output(p, name=None, prefer_edge=None):
     """name: exact device name to pick. In 原生透传 the virtual pad adds a second 'DualSense' audio
-    device; the real one must be remembered by name when the audio is reopened."""
-    w = _wasapi(p)['index']; first = None
+    device; exclude virtual USBIP/VIIPER endpoints and match controller type when picking automatically."""
+    w = _wasapi(p)['index']
+    candidates = []
     for i in range(p.get_device_count()):
         d = p.get_device_info_by_index(i)
         if d['hostApi'] == w and not d.get('isLoopbackDevice') and d['maxOutputChannels'] >= 4 and 'DualSense' in d['name']:
-            if name is None or d['name'] == name:
-                return d
-            first = first or d
-    return None if name else first
+            candidates.append((i, d))
+    if not candidates:
+        return None
+    if name is not None:
+        return next((d for _i, d in candidates if d['name'] == name), None)
+    flags = _dualsense_endpoint_flags()
+    real_candidates = []
+    for idx, d in candidates:
+        ep_name = d['name']
+        if ep_name in flags and flags[ep_name][0]:
+            continue
+        real_candidates.append((idx, d))
+    if not real_candidates:
+        if any(d['name'] in flags for _i, d in candidates):
+            return None
+        real_candidates = candidates
+    if prefer_edge is not None:
+        want = bool(prefer_edge)
+        real_candidates.sort(key=lambda item: (0 if flags.get(item[1]['name'], (False, 'edge' in item[1]['name'].lower()))[1] == want else 1, item[0]))
+    return real_candidates[0][1]
 
 
 def find_loopback(p, name_hint=None):
@@ -102,18 +161,18 @@ class HapticOut:
     and 48 kHz clock drift never stall on the portaudio write boundary or clip without fades.
     """
     RING_CAPACITY = 9600
-    PRIME_FRAMES = 1440
-    TARGET_FRAMES = 1440
+    PRIME_FRAMES = 960
+    TARGET_FRAMES = 960
     MAX_FRAMES = 4800
     FADE_FRAMES = 144
 
-    def __init__(self, p=None, name=None, edge=False):
+    def __init__(self, p=None, name=None, edge=False, prefer_edge=None):
         # Own the PortAudio instance when none is passed, and always terminate it in close():
         # a leaked instance initialised on a finished thread breaks every later WASAPI open.
         self.own = p is None
         self.p = pa_new() if self.own else p
         try:
-            self.dev = find_dualsense_output(self.p, name)
+            self.dev = find_dualsense_output(self.p, name, prefer_edge=(True if edge else prefer_edge))
             if self.dev is None:
                 raise LookupError('没有找到 DualSense 音频设备（需要 USB 线或 DS5Dongle 接收器，普通蓝牙不行）')
             self.lock = threading.Lock(); self.xruns = 0; self.overruns = 0; self.failure = None
@@ -170,6 +229,8 @@ class HapticOut:
                     k = min(self.FADE_FRAMES, frame_count)
                     ramp = np.linspace(0.0, 1.0, k, dtype=np.float32)[:, None]
                     out[:k, :2] *= ramp
+                    kg = min(32, frame_count)
+                    out[:kg, 2:4] *= np.linspace(0.0, 1.0, kg, dtype=np.float32)[:, None]
                 self._last_spk = float(out[-1, 0])
                 return out
             # True underrun: drain remaining samples with a smooth fade-out and require re-priming.
@@ -186,6 +247,8 @@ class HapticOut:
                 k = min(avail, self.FADE_FRAMES)
                 ramp = np.linspace(1.0, 0.0, k, dtype=np.float32)[:, None]
                 out[avail - k:avail, :2] *= ramp
+                kg = min(avail, 32)
+                out[avail - kg:avail, 2:4] *= np.linspace(1.0, 0.0, kg, dtype=np.float32)[:, None]
             elif abs(self._last_spk) > 1e-5:
                 k = min(64, frame_count)
                 ramp = np.linspace(self._last_spk, 0.0, k, dtype=np.float32)

@@ -38,7 +38,7 @@ class SpeakerTests(unittest.TestCase):
         rng = np.random.default_rng(83)
         x = np.concatenate((np.zeros(4800), rng.normal(0, 5, 24000),
                             [np.nan, np.inf, -np.inf], np.zeros(48000)))
-        for headset, edge, ceiling in ((False, False, .58), (False, True, .48), (True, False, .95)):
+        for headset, edge, ceiling in ((False, False, .76), (False, True, .68), (True, False, .95)):
             y = stream(x, headset=headset, edge=edge)
             self.assertTrue(np.isfinite(y).all())
             self.assertLessEqual(np.max(np.abs(y)), ceiling + 1e-6)
@@ -70,13 +70,13 @@ class SpeakerTests(unittest.TestCase):
         for eq in r.PRESETS:
             self.assertEqual(np.max(np.abs(r.render(eq, 0))), 0.)
             y = stream(np.tile(r.render(eq, 1), 20))
-            self.assertLessEqual(np.max(np.abs(y)), .580001)
+            self.assertLessEqual(np.max(np.abs(y)), .760001)
 
     def test_edge_hardware_defaults_and_enable_speaker(self):
         from ds_hid import DualSenseHID, PID_DUALSENSE, PID_EDGE, speaker_hw_defaults
-        self.assertEqual(speaker_hw_defaults(PID_DUALSENSE), (0x56, 2))
-        self.assertEqual(speaker_hw_defaults(PID_EDGE), (0x4A, 1))
-        for pid, exp_vol, exp_pre, exp_edge in ((PID_DUALSENSE, 0x56, 2, False), (PID_EDGE, 0x4A, 1, True)):
+        self.assertEqual(speaker_hw_defaults(PID_DUALSENSE), (0x64, 4))
+        self.assertEqual(speaker_hw_defaults(PID_EDGE), (0x64, 3))
+        for pid, exp_vol, exp_pre, exp_edge in ((PID_DUALSENSE, 0x64, 4, False), (PID_EDGE, 0x64, 3, True)):
             sent = []
             h = DualSenseHID.__new__(DualSenseHID)
             h.pid = pid
@@ -127,22 +127,21 @@ class SpeakerTests(unittest.TestCase):
         tone = lambda start, n: (0.4 * np.sin(2 * np.pi * 1000 * (np.arange(n) + start) / 48000)).astype(np.float32)
         z480 = np.zeros(480, np.float32)
 
-        # Below PRIME_FRAMES (1440): stays silent and unprimed without counting underruns.
+        # Below PRIME_FRAMES (960): stays silent and unprimed without counting underruns.
         out.feed(z480, z480, tone(0, 480), headset=True)
-        out.feed(z480, z480, tone(480, 480), headset=True)
         self.assertEqual(float(np.max(np.abs(out._pull_frames(480)[:, 0]))), 0.0)
         self.assertFalse(out._primed)
         self.assertEqual(out.xruns, 0)
 
-        # Reaching PRIME_FRAMES primes playback with a 3 ms fade-in from 0.
-        out.feed(z480, z480, tone(960, 480), headset=True)
+        # Reaching PRIME_FRAMES (960) primes playback with a 3 ms fade-in from 0.
+        out.feed(z480, z480, tone(480, 480), headset=True)
         first = out._pull_frames(480)[:, 0]
         self.assertTrue(out._primed)
         self.assertEqual(float(first[0]), 0.0)
         self.assertGreater(float(np.max(np.abs(first))), 0.25)
 
         # Push and pull past RING_CAPACITY to verify wrap-around continuity.
-        idx = 1440
+        idx = 960
         played = [first]
         for _ in range(25):
             out.feed(z480, z480, tone(idx, 480), headset=True)
@@ -171,7 +170,7 @@ class SpeakerTests(unittest.TestCase):
         self.assertLess(abs(float(last_pull[rem - 1])), 0.02)
         self.assertEqual(float(np.max(np.abs(last_pull[rem:]))), 0.0)
 
-        # A single 480-frame chunk must wait until 1440 frames accumulate again.
+        # A single 480-frame chunk must wait until 960 frames accumulate again.
         out.feed(z480, z480, tone(0, 480), headset=True)
         self.assertEqual(float(np.max(np.abs(out._pull_frames(480)[:, 0]))), 0.0)
         self.assertFalse(out._primed)

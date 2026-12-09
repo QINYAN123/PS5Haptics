@@ -331,8 +331,13 @@ class ButtonMap:
         out = []
         for key in _TRIGGERS:
             t = self.single_bindings.get(key, key)
-            parts = _target_pad_parts(t) if isinstance(t, str) else ()
-            eff = next((effects[p] for p in parts if p in effects), off) if is_combo_target(t) else effects.get(t, off)
+            if not isinstance(t, str):
+                eff = off
+            elif is_combo_target(t):
+                parts = _target_pad_parts(t)
+                eff = next((effects[p] for p in parts if p in effects), off)
+            else:
+                eff = effects.get(t, off)
             out.append(eff)
         return tuple(out)
 
@@ -362,7 +367,7 @@ class ButtonMap:
             axis, bit = _TRIGGERS[source]
             level = report[axis]
             target = self.single_bindings.get(source, source)
-            if force_digital or target not in _TRIGGERS:
+            if force_digital or not (isinstance(target, str) and target in _TRIGGERS):
                 pressed = level >= (96 if self.trigger_down[source] else 128)
                 self.trigger_down[source] = pressed
             else:
@@ -440,6 +445,8 @@ class ButtonMap:
         return found
 
     def _emit_pad_target(self, out, dirs, target, pressed, level):
+        if not isinstance(target, str):
+            return dirs
         if target in _TRIGGERS:
             axis, bit = _TRIGGERS[target]
             if level > out[axis]:
@@ -472,10 +479,10 @@ class ButtonMap:
             if source in suppressed:
                 continue
             target = self.single_bindings.get(source, source)
-            pressed, level = self._source_state(source, report, original_dirs)
-            if not pressed and target in BUTTONS and target not in _TRIGGERS and target not in _DPAD:
-                continue
             if target == NONE_TARGET or is_key_target(target) or is_macro_target(target):
+                continue
+            pressed, level = self._source_state(source, report, original_dirs)
+            if not pressed and isinstance(target, str) and target in BUTTONS and target not in _TRIGGERS and target not in _DPAD:
                 continue
             if is_combo_target(target):
                 if pressed:
