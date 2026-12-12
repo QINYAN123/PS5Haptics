@@ -73,50 +73,71 @@ def _wasapi(p):
     return p.get_host_api_info_by_type(pa.paWASAPI)
 
 
+def _classify_audio_parent(chain):
+    """Return True for USBIP, False for hardware and None while PnP is incomplete."""
+    for node in chain:
+        node = node.upper()
+        if node.startswith(('PCI\\', 'ACPI\\')):
+            return False
+        if node.startswith('ROOT\\') or 'USBIP' in node or 'VHCI' in node:
+            return True
+    return None
+
+
 def _dualsense_endpoint_flags():
     """Return {endpoint_name: (is_virtual_usbip, is_edge)} via Windows PnP parent device chain."""
-    flags = {}
+    initialized = False
     try:
         import comtypes
-        from ctypes import byref, create_unicode_buffer, c_uint32, c_wchar_p
-        from pad_speaker import render_endpoints
         try:
             comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
-        except OSError:
+            initialized = True
+        except OSError:  # An existing STA is already usable.
             pass
-        cfg = ctypes.windll.cfgmgr32
-        for ep_name, dev in render_endpoints():
-            if 'DualSense' not in ep_name:
-                continue
-            try:
-                dev_id = dev.GetId()
-            except Exception:
-                continue
-            inst_id = f'SWD\\MMDEVAPI\\{dev_id}'
-            chain = [inst_id]
-            dn = c_uint32()
-            if cfg.CM_Locate_DevNodeW(byref(dn), c_wchar_p(inst_id), 0) == 0:
-                for _ in range(6):
-                    par = c_uint32()
-                    if cfg.CM_Get_Parent(byref(par), dn, 0) != 0:
-                        break
-                    buf = create_unicode_buffer(512)
-                    if cfg.CM_Get_Device_IDW(par, buf, 512, 0) != 0:
-                        break
-                    chain.append(buf.value)
-                    dn = par
-            up = [s.upper() for s in chain]
-            is_virtual = any(s.startswith('ROOT\\') or 'USBIP' in s or 'VHCI' in s for s in up)
-            is_edge = ('edge' in ep_name.lower()) or any('PID_0DF2' in s for s in up)
-            flags[ep_name] = (is_virtual, is_edge)
+        return _enumerate_pad_outputs()
     except Exception:
         return {}
+    finally:
+        if initialized:
+            comtypes.CoUninitialize()
+
+
+def _enumerate_pad_outputs():
+    from ctypes import byref, create_unicode_buffer, c_uint32, c_wchar_p
+    from pad_speaker import render_endpoints
+    flags = {}
+    cfg = ctypes.windll.cfgmgr32
+    for ep_name, dev in render_endpoints():
+        if 'DualSense' not in ep_name:
+            continue
+        flags[ep_name] = (None, 'edge' in ep_name.lower())
+        try:
+            dev_id = dev.GetId()
+        except Exception:
+            continue
+        inst_id = f'SWD\\MMDEVAPI\\{dev_id}'
+        chain = [inst_id]
+        dn = c_uint32()
+        if cfg.CM_Locate_DevNodeW(byref(dn), c_wchar_p(inst_id), 0) == 0:
+            for _ in range(12):
+                par = c_uint32()
+                if cfg.CM_Get_Parent(byref(par), dn, 0) != 0:
+                    break
+                buf = create_unicode_buffer(512)
+                if cfg.CM_Get_Device_IDW(par, buf, 512, 0) != 0:
+                    break
+                chain.append(buf.value)
+                dn = par
+        up = [s.upper() for s in chain]
+        is_virtual = _classify_audio_parent(up)
+        is_edge = ('edge' in ep_name.lower()) or any('PID_0DF2' in s for s in up)
+        flags[ep_name] = (is_virtual, is_edge)
     return flags
 
 
 def find_dualsense_output(p, name=None, prefer_edge=None):
-    """name: exact device name to pick. In 原生透传 the virtual pad adds a second 'DualSense' audio
-    device; exclude virtual USBIP/VIIPER endpoints and match controller type when picking automatically."""
+    """Prefer the previous physical output. Windows may renumber it on reconnect.
+    Only rebind a changed name to a single confirmed physical pad of the same model."""
     w = _wasapi(p)['index']
     candidates = []
     for i in range(p.get_device_count()):
@@ -125,23 +146,23 @@ def find_dualsense_output(p, name=None, prefer_edge=None):
             candidates.append((i, d))
     if not candidates:
         return None
-    if name is not None:
-        return next((d for _i, d in candidates if d['name'] == name), None)
     flags = _dualsense_endpoint_flags()
-    real_candidates = []
-    for idx, d in candidates:
-        ep_name = d['name']
-        if ep_name in flags and flags[ep_name][0]:
-            continue
-        real_candidates.append((idx, d))
-    if not real_candidates:
-        if any(d['name'] in flags for _i, d in candidates):
-            return None
-        real_candidates = candidates
+    # WASAPI can list a virtual endpoint seconds before its PnP path is available.
+    if flags:
+        candidates = [(i, d) for i, d in candidates if flags.get(d['name'], (None,))[0] is False]
+    if not candidates:
+        return None
+    if name is not None:
+        for _, d in candidates:
+            if d['name'] == name:
+                return d
+        edge = bool(prefer_edge) if prefer_edge is not None else 'edge' in name.lower()
+        matches = [d for _, d in candidates if flags.get(d['name']) == (False, edge)]
+        return matches[0] if len(matches) == 1 else None
     if prefer_edge is not None:
         want = bool(prefer_edge)
-        real_candidates.sort(key=lambda item: (0 if flags.get(item[1]['name'], (False, 'edge' in item[1]['name'].lower()))[1] == want else 1, item[0]))
-    return real_candidates[0][1]
+        candidates.sort(key=lambda item: (0 if flags.get(item[1]['name'], (False, 'edge' in item[1]['name'].lower()))[1] == want else 1, item[0]))
+    return candidates[0][1]
 
 
 def find_loopback(p, name_hint=None):
@@ -185,6 +206,7 @@ class HapticOut:
             self._count = 0
             self._primed = False
             self._last_spk = 0.0
+            self._last_grip = (0.0, 0.0)
             self._started_at = time.monotonic()
             self._last_cb = self._started_at
             self.stream = pa_open(self.p, format=pa.paFloat32, channels=4, rate=RATE, output=True,
@@ -232,6 +254,7 @@ class HapticOut:
                     kg = min(32, frame_count)
                     out[:kg, 2:4] *= np.linspace(0.0, 1.0, kg, dtype=np.float32)[:, None]
                 self._last_spk = float(out[-1, 0])
+                self._last_grip = (float(out[-1, 2]), float(out[-1, 3]))
                 return out
             # True underrun: drain remaining samples with a smooth fade-out and require re-priming.
             self.xruns += 1
@@ -254,6 +277,11 @@ class HapticOut:
                 ramp = np.linspace(self._last_spk, 0.0, k, dtype=np.float32)
                 out[:k, 0] = ramp
                 out[:k, 1] = ramp
+            if not avail:
+                # An exactly empty callback has no tail in the ring to fade out.
+                kg = min(32, frame_count)
+                out[:kg, 2:4] = np.linspace(1.0, 0.0, kg, dtype=np.float32)[:, None] * self._last_grip
+            self._last_grip = (0.0, 0.0)
             self._last_spk = 0.0
             return out
 

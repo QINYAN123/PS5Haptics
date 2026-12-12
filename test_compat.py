@@ -20,6 +20,13 @@ from takeover import gaming_pad_paths, instance_path, x360_report, VirtualX360
 PAD = r'HID\VID_054C&PID_0CE6&MI_03\7&3a227958&0&0000'
 
 
+def destroy_test_root(root):
+    # Multiple independent Tk roots share the event queue in this test process.
+    for job in root.tk.splitlist(root.tk.call('after', 'info')):
+        root.after_cancel(job)
+    root.destroy()
+
+
 def device(path, desc='HID-compliant game controller', present=True):
     d = {'present': present, 'gamingDevice': True, 'symbolicLink': 'x', 'vendor': 'v', 'product': 'p', 'serialNumber': '',
          'usage': 'Gamepad', 'description': desc, 'deviceInstancePath': path, 'baseContainerDeviceInstancePath': 'y',
@@ -281,7 +288,7 @@ def test_presets():
         p2 = tk.StringVar(root); bind_presets(p2, sv2)                                                      # saved non-preset setup
         assert p2.get() == '自定义' and sv2['custom_trigger_mode'].get() == '叠加' and sv2['custom_fusion'].get() == '替换'
     finally:
-        root.destroy()
+        destroy_test_root(root)
 
 
 def test_next_step():
@@ -635,7 +642,7 @@ def test_equal_peak_wave_changes():
     assert not any(render(10, pulses))
 
 
-def test_silent_source_releases_audio_triggers(scene="游戏", suppress=False):
+def test_silent_source_releases_audio_triggers(scene="游戏", suppress=False, retry_release=False, reconnect=False):
     from contextlib import ExitStack
     from tempfile import TemporaryDirectory
     from unittest.mock import Mock, patch
@@ -644,12 +651,16 @@ def test_silent_source_releases_audio_triggers(scene="游戏", suppress=False):
     logs = []
     cfg = dict(app.DEFAULTS, mode='普通', capture='系统', speaker_mode='关闭', source_hint='loop',
                pbz_fx=False, ww_fx=False, ww_vision=False, scene=scene, scenes={scene: {"suppress_background": suppress}})
+    if retry_release:
+        cfg['trigger_mode'] = '关闭'
     runner = app.Runner(cfg, logs.append)
     clock = [100.]
     first = True
     def get(timeout):
         nonlocal first
         clock[0] += timeout
+        if reconnect and clock[0] > 100.7:
+            hid.reopen_count = 1
         if first:
             first = False
             return np.ones(2 * app.HOP, np.float32)
@@ -662,6 +673,9 @@ def test_silent_source_releases_audio_triggers(scene="游戏", suppress=False):
     hid.read_error = None
     hid.l2 = hid.r2 = 128
     hid.last = (None, None)
+    hid.reopen_count = 0
+    if retry_release:
+        hid.set_triggers.side_effect = [False, True]
     hid.poll_input.return_value = (0.5, 0.5)
     hid.buttons.last_action = -100.
     hid.buttons.drain.return_value = ()
@@ -680,7 +694,11 @@ def test_silent_source_releases_audio_triggers(scene="游戏", suppress=False):
         runner.run()
         assert not (pathlib.Path(tmp) / 'last-error.txt').exists(), logs
     effects = [args[0][0][0] for args in hid.set_triggers.call_args_list]
-    if suppress:
+    if retry_release:
+        assert effects == [app.effect_off()[0]] * 2, effects
+    elif reconnect:
+        assert effects[-2:] == [app.effect_off()[0]] * 2, effects
+    elif suppress:
         assert effects and all(e == app.effect_off()[0] for e in effects), (scene, effects)
     else:
         assert effects[0] == 0x26 and effects[-1] == app.effect_off()[0], effects
@@ -1410,7 +1428,7 @@ def test_v2331_ps_screenshot():
     for on in (False, True):
         root = ui_scifi.run_ui(dict(app.DEFAULTS, ps_screenshot=on), ui_scifi.DemoRunner, lambda _c: None, lambda: '', None)
         root.update_idletasks()
-        root.destroy()
+        destroy_test_root(root)
 
 
 def test_v2332_free_button_mapping_and_key_output():
@@ -1604,7 +1622,7 @@ def test_v2332_free_button_mapping_and_key_output():
     assert '按键映射' in root._pages
     root._show('按键映射')
     root.update_idletasks()
-    root.destroy()
+    destroy_test_root(root)
 
 
 def test_v2333_speaker_edge_and_manual_gain():
@@ -1714,7 +1732,7 @@ def test_v2333_speaker_edge_and_manual_gain():
     assert root._hooks['frames']['游戏'] is not None
     root._show('设置')
     root.update_idletasks()
-    root.destroy()
+    destroy_test_root(root)
 
 
 def test_v2334_dualsense_edge_buttons_and_layout():
@@ -1816,7 +1834,7 @@ def test_v2334_dualsense_edge_buttons_and_layout():
         root.update()
         time.sleep(0.02)
     assert any(s.get('pad_layout') == 'PS5 精英' for s in saved), saved
-    root.destroy()
+    destroy_test_root(root)
 
 
 def test_v2335_regressions():
@@ -1897,7 +1915,7 @@ def test_v2335_regressions():
             root._hooks['map_state']['sync_editor']('fn_l')
             root._hooks['map_state']['refresh_ui']()
             root.update_idletasks()
-            root.destroy()
+            destroy_test_root(root)
     finally:
         i18n.set_lang(orig_lang)
 
@@ -2073,7 +2091,29 @@ def test_v2336_github_issue_fixes():
         assert not iso.path.exists() and iso.receipt is None
 
 
+def test_trigger_short_write():
+    from ds_hid import effect_off
+    h = DualSenseHID.__new__(DualSenseHID)
+    h.lock = threading.Lock()
+    h.recovering = threading.Event()
+    h.last = (None, None)
+    h.last_write = 0.0
+    h.reader = object()
+    h.dev = FakeDev()
+    off = effect_off()
+    for count in (-1, 0, 12):
+        h.dev.write = lambda report: count
+        assert not h.set_triggers(off, off)
+        assert h.last == (None, None) and h.last_write == 0
+    h.dev.write = len
+    assert h.set_triggers(off, off)
+    assert not h.set_triggers(off, off)
+
+
 if __name__ == '__main__':
+    test_trigger_short_write()
+    test_silent_source_releases_audio_triggers(retry_release=True)
+    test_silent_source_releases_audio_triggers(reconnect=True)
     test_scene_suppression()
     test_proc_loopback_multi_pid_and_stickiness()
     test_proc_hot_reattach_and_stick_coalescing()

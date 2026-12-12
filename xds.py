@@ -272,8 +272,8 @@ class VirtualDualSense:
         return bytes(r) if r is not None else report
 
     def forward(self, report):
-        # the pad reports ~1000x/s, mostly because gyro / timestamps move. Forward at once when sticks,
-        # triggers or buttons change (bytes 1..10), otherwise at most every 4 ms (game sees 250 Hz motion)
+        # Flush button, trigger and touch-contact edges immediately. Byte 7 is a
+        # rolling packet counter, so including it would defeat motion throttling.
         now = time.perf_counter()
         context = self.bike_context
         bike = context() if context is not None else 'other'
@@ -284,7 +284,7 @@ class VirtualDualSense:
             self._gate_pull.clear()
             self._gate_down.update(L=False, R=False)
         stick_key = bytes(report[1:5])
-        ctrl_key = bytes(report[5:11])
+        ctrl_key = (report[5:7], report[8:11], report[33] & 0x80, report[37] & 0x80)
         dt = now - getattr(self, '_last_fw', 0.0)
         if ctrl_key == getattr(self, '_last_ctrl', None):
             if stick_key == getattr(self, '_last_stick', None) and dt < 0.004:

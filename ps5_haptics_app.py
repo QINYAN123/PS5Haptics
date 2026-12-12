@@ -459,7 +459,8 @@ class Runner:
             raise
 
     def _open_audio(self, hint_override=None, output_name=None, prefer_edge=None):
-        for attempt in range(6):
+        retries = 10  # Allow the Windows audio device tree to settle after USB enumeration.
+        for attempt in range(retries + 1):
             if self.stop_ev.is_set():
                 raise RuntimeError('已取消')
             p = stream = out = None
@@ -477,9 +478,9 @@ class Runner:
             except PermissionError:
                 raise
             except (LookupError, OSError) as exc:
-                if attempt == 5:
+                if attempt == retries:
                     raise RuntimeError(f'打开{stage}失败：{exc}') from exc
-                self.log(f'{stage}暂不可用，正在重新枚举设备（{attempt + 1}/5）：{exc}')
+                self.log(f'{stage}暂不可用，正在重新枚举设备（{attempt + 1}/{retries}）：{exc}')
             finally:
                 if p is not None and out is None:
                     close_stream(stream)
@@ -756,6 +757,9 @@ class Runner:
                             raise
                         self.log(str(exc) + ' 尝试恢复原来的声音设备。')
                         p, src, stream, out = self._open_audio(previous, real_out, prefer_edge=getattr(hid, 'is_edge', False))
+                    real_out = out.dev['name']
+                    if pad_tap is not None:
+                        pad_tap.real_name = real_out
                     ch = src['maxInputChannels']; rate = int(src['defaultSampleRate'])
                     self.stats['source'] = ep_source = f"{src['name']}  {ch}声道 {rate}Hz"
                     while not self.q.empty():
@@ -771,7 +775,11 @@ class Runner:
                     raise RuntimeError('PS5 手柄输入中断：' + str(hid.read_error))
                 # WASAPI loopback may stop delivering packets altogether during silence.
                 # Keep processing until the last audio-driven trigger has actually been released.
-                needs_idle_audio = (self.capture_locked or takeover or spk is not None or vision is not None or max(last_trig) > 0
+                release_pending = (not trig_released and
+                                   (self.cfg.get('trigger_mode') == '关闭' or
+                                    (not native and self.cfg.get('trigger_mode') == '纯用游戏')))
+                needs_idle_audio = (release_pending or getattr(hid, 'reopen_count', 0) != hid_reopens
+                                    or self.capture_locked or takeover or spk is not None or vision is not None or max(last_trig) > 0
                                     or any(self.cfg.get(k) for k in CONTROL_HAPTICS.values())
                                     or (fx is not None and (fx.voices or any(fx.triggers()))))
                 use_ring = isinstance(getattr(out, '_use_ring', False), bool) and out._use_ring
@@ -1071,6 +1079,12 @@ class Runner:
                     elif not takeover and time.monotonic() - spk_assert > 30.0:
                         need_spk_assert = True
                 last_spk_cfg = spk_cfg_now
+                if cur_hid_reopens != hid_reopens:
+                    # A reopened device has no confirmed trigger state.
+                    last_trig = (-1, -1)
+                    last_static = (None, None)
+                    trig_released = False
+                    native_phys = [effect_off(), effect_off()]
                 hid_reopens = cur_hid_reopens
                 if need_spk_assert:   # route on change, HID reconnect, or periodically in 普通 mode only
                     spk_assert = time.monotonic()
@@ -1270,8 +1284,8 @@ class Runner:
                     if native and vpad is not None:
                         vpad.gate['L'] = vpad.gate['R'] = None
                     if not trig_released:
-                        hid.set_triggers(effect_off(), effect_off(), force=True)
-                        trig_released = True; last_trig = (-1, -1); last_static = (None, None)
+                        trig_released = hid.set_triggers(effect_off(), effect_off(), force=True)
+                        last_trig = (-1, -1); last_static = (None, None)
                         native_phys = [effect_off(), effect_off()]
                     trig_active = [False, False]; trig_hold_until = [0.0, 0.0]; amp = None
                 elif native:
@@ -1313,7 +1327,8 @@ class Runner:
                 elif trig_mode == '纯用游戏':
                     # no game commands reach us here; in overlay mode the game writes to the pad itself, so stay off it
                     if not trig_released:
-                        hid.set_triggers(effect_off(), effect_off(), force=True); trig_released = True; last_trig = (-1, -1); last_static = (None, None)
+                        trig_released = hid.set_triggers(effect_off(), effect_off(), force=True)
+                        last_trig = (-1, -1); last_static = (None, None)
                     amp = None
                 elif control_triggers is not None:
                     hid.set_triggers(*button_map.trigger_effects(*control_triggers, off=effect_off()))

@@ -337,22 +337,25 @@ class DualSenseHID:
         return self.l2 / 255, self.r2 / 255
 
     def set_triggers(self, left_effect, right_effect, min_interval=0.016, force=False):
-        now = time.monotonic()
-        if not force and (left_effect, right_effect) == self.last:
-            return False
-        if not force and now - self.last_write < min_interval:
-            return False
         with self.lock:
+            now = time.monotonic()
             if self.recovering.is_set():
                 return False
+            if not force and ((left_effect, right_effect) == self.last or now - self.last_write < min_interval):
+                return False
+            report = output_report(right=right_effect, left=left_effect)
             try:
-                self.dev.write(output_report(right=right_effect, left=left_effect))
+                written = self.dev.write(report)
+                if written is not None and written < len(report):
+                    raise OSError(f'Incomplete trigger report: {written}/{len(report)} bytes')
             except (OSError, ValueError):
-                if self.reader is None or force:
+                if self.reader is None:
                     raise
                 return False
-        self.last = (left_effect, right_effect); self.last_write = now
-        return True
+            # Keep the write and its cache update atomic with respect to reconnects.
+            self.last = (left_effect, right_effect)
+            self.last_write = now
+            return True
 
     def release(self):
         try:
