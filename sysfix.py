@@ -59,8 +59,13 @@ def find_pbz_log_dir():
 
 # ---------------------------------------------------------------- Intel USB audio offload
 def _ps(cmd):
-    r = subprocess.run(['powershell', '-NoProfile', '-Command', cmd], capture_output=True, text=True, creationflags=NOWIN, timeout=30)
-    return r.stdout.strip()
+    # Windows PowerShell normally writes the OEM code page even in Python UTF-8 mode.
+    script = '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); ' + cmd
+    r = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', script],
+                       capture_output=True, creationflags=NOWIN, timeout=30)
+    if r.returncode:
+        raise RuntimeError(r.stderr.decode('utf-8', errors='replace').strip() or f'PowerShell exit {r.returncode}')
+    return r.stdout.decode('utf-8-sig').strip()
 
 
 def intel_offload_devices():

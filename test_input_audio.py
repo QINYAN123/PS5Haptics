@@ -10,6 +10,12 @@ import xds
 from pad_input import ButtonMap
 
 
+class SystemCheck(unittest.TestCase):
+    def test_powershell_unicode(self):
+        from sysfix import _ps
+        self.assertEqual(_ps("Write-Output 'USB 音频设备'"), 'USB 音频设备')
+
+
 class NativeReports(unittest.TestCase):
     @staticmethod
     def capture(rows):

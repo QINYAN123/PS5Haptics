@@ -2730,6 +2730,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     fr = tk.Frame(p.body, bg=PANEL); fr.pack(fill='x', pady=(px(8), 0))
     intel_lb = tk.Label(p.body, text='', bg=PANEL, fg=DIM, font=(ZH, 9), justify='left', anchor='w', wraplength=px(900))
     sysstate = {'missing': [], 'asked': False}
+    system_results = queue.SimpleQueue()
 
     def check_system(auto=False):
         def work():
@@ -2742,9 +2743,9 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
                 itxt = ('检测到「适用于 USB 音频的英特尔® 智音技术」且处于开启状态：它可能吞掉手柄的触感声道。'
                         '点右边按钮在本软件运行期间关闭它，退出软件时自动恢复。') if on else \
                        ('英特尔 USB 音频：已关闭或本机没有，无需处理。' if intel else '英特尔 USB 音频：本机没有这个设备，无需处理。')
-                root.after(0, lambda: show_sys(txt, miss, itxt, bool(on), auto))
+                system_results.put((txt, miss, itxt, bool(on), auto))
             except Exception as exc:
-                err = str(exc); root.after(0, lambda: dep_lb.configure(text='系统检查失败：' + err))
+                system_results.put(str(exc))
         threading.Thread(target=work, daemon=True).start()
 
     def show_sys(txt, miss, itxt, intel_on, auto):
@@ -2935,6 +2936,13 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
 
     def pump():
         tick['n'] += 1; slow = tick['n'] % 4 == 0
+        # The worker can finish after the window closes. Only the GUI thread touches Tk.
+        while not system_results.empty():
+            result = system_results.get()
+            if isinstance(result, str):
+                dep_lb.configure(text='系统检查失败：' + result)
+            else:
+                show_sys(*result)
         while not msgs.empty():
             add_log(msgs.get())
         if time.monotonic() - fsc['t'] > 1.0:                # another program fullscreen: stop drawing entirely
