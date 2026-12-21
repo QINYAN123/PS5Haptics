@@ -794,6 +794,8 @@ class WWVision:
                     self.trace.write(f'{int(time.time() * 1000)}\tshot_error\t{self.shot_error}\n')
 
     def _snapshot(self, frame, tag):
+        if not self.shots_dir or self.stop_ev.is_set():
+            return
         self._collect_shots()
         if len(self.pending_shots) >= 2 or self.shots >= 300:
             return
@@ -841,14 +843,14 @@ class WWVision:
                 if now - start >= HOLD_S and bit not in self.hold_fired:
                     self.hold_fired.add(bit); self.holds += 1
                     self.burst_until = max(self.burst_until, now + BURST_S)
-                    if len(self.shot_due) < 6:
+                    if self.shots_dir and len(self.shot_due) < 6:
                         self.shot_due.append((now + 0.3, 'H', f'hold{bit}'))
                     if self.trace is not None:
                         self.trace.write(f'{int(time.time() * 1000)}\thold\tbit={bit}\n')
             elif bit in self.hold_since:
                 if bit in self.hold_fired:                   # released after a long press: the move just landed
                     self.burst_until = max(self.burst_until, now + BURST_S)
-                    if len(self.shot_due) < 6:
+                    if self.shots_dir and len(self.shot_due) < 6:
                         self.shot_due.append((now + 0.3, 'H', f'release{bit}'))
                 self.hold_since.pop(bit, None); self.hold_fired.discard(bit)
 

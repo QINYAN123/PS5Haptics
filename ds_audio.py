@@ -110,6 +110,9 @@ def _enumerate_pad_outputs():
     for ep_name, dev in render_endpoints():
         if 'DualSense' not in ep_name:
             continue
+        if ep_name in flags:
+            flags[ep_name] = (None, False)  # 同名端点无法安全区分
+            continue
         flags[ep_name] = (None, 'edge' in ep_name.lower())
         try:
             dev_id = dev.GetId()
@@ -148,8 +151,7 @@ def find_dualsense_output(p, name=None, prefer_edge=None):
         return None
     flags = _dualsense_endpoint_flags()
     # WASAPI can list a virtual endpoint seconds before its PnP path is available.
-    if flags:
-        candidates = [(i, d) for i, d in candidates if flags.get(d['name'], (None,))[0] is False]
+    candidates = [(i, d) for i, d in candidates if flags.get(d['name'], (None,))[0] is False]
     if not candidates:
         return None
     if name is not None:
@@ -209,6 +211,7 @@ class HapticOut:
             self._last_grip = (0.0, 0.0)
             self._started_at = time.monotonic()
             self._last_cb = self._started_at
+            self.output_peak = 0.0
             self.stream = pa_open(self.p, format=pa.paFloat32, channels=4, rate=RATE, output=True,
                                   output_device_index=self.dev['index'], frames_per_buffer=480,
                                   stream_callback=self._callback)
@@ -288,6 +291,7 @@ class HapticOut:
     def _callback(self, in_data, frame_count, time_info, status):
         try:
             out = self._pull_frames(frame_count)
+            self.output_peak = max(self.output_peak, float(np.max(np.abs(out[:, 0]), initial=0)))
             return (out.tobytes(), pa.paContinue)
         except Exception as exc:
             self.failure = exc
@@ -331,6 +335,11 @@ class HapticOut:
         while self.buffered_frames() > 0 and time.monotonic() < deadline and self.failure is None:
             time.sleep(0.005)
 
+    def check_callback(self):
+        # PortAudio 仍可报告活动，但正常静音时回调也应持续推进。
+        if self.stream is not None and self.failure is None and time.monotonic() - self._last_cb > 1.5:
+            self.failure = OSError('手柄音频输出回调超时')
+
     def feed(self, left, right, speaker=None, headset=False, block=False):
         n = len(left)
         buf = np.zeros((n, 4), np.float32)
@@ -351,13 +360,7 @@ class HapticOut:
                 else:
                     self.failure = exc
             return
-        if self.stream is not None and self.failure is None:
-            if time.monotonic() - self._last_cb > 1.0:
-                try:
-                    if not self.stream.is_active():
-                        self.failure = OSError('DualSense audio stream stopped')
-                except OSError as exc:
-                    self.failure = exc
+        self.check_callback()
         if block:
             deadline = time.monotonic() + 1.0
             while self.buffered_frames() > self.TARGET_FRAMES and time.monotonic() < deadline and self.failure is None:

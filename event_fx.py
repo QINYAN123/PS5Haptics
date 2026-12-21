@@ -191,6 +191,15 @@ class EventFX:
         return fired
 
     # ---------------------------------------------------------------- output
+    def render_active(self, n):
+        if self.voices:
+            return self.render(n)
+        self.clock += n  # 只推进扳机、冷却和扬声器计时
+        return None
+
+    def has_native_gain(self):
+        return self.native_now != 1.0 or (bool(self.native) and any(self.clock < until for _, until, _ in self.native.values()))
+
     def native_gain(self, n):
         """Per-sample gain ramp for the game's native haptics over the next n samples."""
         target = 1.0

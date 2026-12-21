@@ -118,20 +118,57 @@ def _kill_process_tree(pid):
 
 
 def _cleanup_orphan_hosts(log):
+    # 只认本目录启动、且命令行记录的父进程确已不存在的宿主。
     try:
-        from proc_loopback import find_pids
-        if 'viiperhost.exe' not in find_pids('viiperhost.exe'):
-            return False
-    except Exception:
+        import psutil
+    except ImportError:
         return False
+    exe = pathlib.Path(host_command()[0])
+    if exe.name.lower() != 'viiperhost.exe':
+        return False
+    cleaned = False
+    failed = False
     try:
-        subprocess.run(['taskkill', '/F', '/T', '/IM', 'VIIPERHost.exe'],
-                       capture_output=True, creationflags=0x08000000, timeout=5)
-    except Exception:
+        for proc in psutil.process_iter(['name']):
+            try:
+                if (proc.info['name'] or '').lower() != 'viiperhost.exe' or pathlib.Path(proc.exe()) != exe:
+                    continue
+                args = proc.cmdline()
+                parent = proc.ppid()
+                if parent > 0 and len(args) == 2 and args[1] == str(parent) and not psutil.pid_exists(parent):
+                    # PyInstaller onefile leaves a bootloader and its worker.
+                    # Never extend orphan cleanup to unrelated descendants.
+                    children = []
+                    for child in proc.children():
+                        try:
+                            if pathlib.Path(child.exe()) == exe:
+                                children.append(child)
+                        except psutil.NoSuchProcess:
+                            pass
+                    for target in [*children, proc]:
+                        try:
+                            target.kill()
+                            target.wait(timeout=2)
+                        except psutil.NoSuchProcess:
+                            pass
+                        except (psutil.Error, OSError):
+                            failed = True
+                    cleaned = True
+            except (psutil.Error, OSError):
+                continue
+    except (psutil.Error, OSError):
         pass
-    log('检测到残留的虚拟手柄宿主程序，已自动清理。')
-    time.sleep(0.35)
-    return True
+    if failed:
+        log('未能确认残留的虚拟手柄宿主程序已全部退出。')
+        return False
+    if cleaned:
+        log('已清理失去父进程的虚拟手柄宿主程序。')
+        time.sleep(0.35)
+    return cleaned
+
+
+class HostStartupCancelled(RuntimeError):
+    pass
 
 
 class VirtualDualSense:
@@ -153,6 +190,19 @@ class VirtualDualSense:
         self.bike_input = BikeInput()
         self.bike_context = None
         self.ready = threading.Event(); self.error = None
+        self._startup = threading.Event()
+        self._closing = threading.Event()
+
+    def _fail(self, message):
+        with self.lock:
+            if not self._closing.is_set() and self.error is None:
+                self.error = message
+                self.ready.clear()
+                self._startup.set()
+
+    def check_health(self):
+        if self.error:
+            raise RuntimeError('虚拟 PS5 手柄宿主程序（VIIPERHost）连接中断：' + self.error)
 
     def _on_raw(self, data):
         try:
@@ -181,7 +231,12 @@ class VirtualDualSense:
     def _recv_exact(self, n):
         b = b''
         while len(b) < n:
-            c = self.sock.recv(n - len(b))
+            if self._closing.is_set():
+                raise ConnectionError('连接已关闭')
+            try:
+                c = self.sock.recv(n - len(b))
+            except socket.timeout:
+                continue  # 空闲或半包，保留已读字节
             if not c:
                 raise ConnectionError('VIIPERHost 已退出')
             b += c
@@ -190,21 +245,41 @@ class VirtualDualSense:
     def _read_loop(self):
         try:
             while True:
-                kind = self._recv_exact(1); n = struct.unpack('<H', self._recv_exact(2))[0]
+                kind, n = struct.unpack('<cH', self._recv_exact(3))
                 payload = self._recv_exact(n) if n else b''
                 if kind == b'R':
                     self._on_raw(payload)
                 elif kind == b'L':
                     self.logs.append((payload[0] if payload else 0, payload[1:].decode('utf8', 'replace')))
                 elif kind == b'O':
-                    self.ready.set()
+                    with self.lock:
+                        if self._closing.is_set() or self.error:
+                            return
+                        self.ready.set()
+                        self._startup.set()
                 elif kind == b'E':
-                    self.error = payload.decode('utf8', 'replace'); self.ready.set(); return
+                    self._fail(payload.decode('utf8', 'replace') or '宿主程序返回错误')
+                    return
         except Exception as exc:
-            if not self.ready.is_set():
-                self.error = str(exc); self.ready.set()
+            self._fail(str(exc) or '接收失败')
 
-    def open(self):
+    def _check_cancel(self, cancel):
+        if self._closing.is_set() or (cancel is not None and cancel.is_set()):
+            raise HostStartupCancelled('VIIPERHost 启动已取消')
+
+    def _wait_startup(self, event, cancel, timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            self._check_cancel(cancel)
+            if event.is_set():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            event.wait(min(0.05, remaining))
+
+    def open(self, cancel=None, port_timeout=15):
+        self._check_cancel(cancel)
         try:
             interfaces = Vhci().interfaces()
         except (OSError, RuntimeError) as exc:
@@ -225,15 +300,37 @@ class VirtualDualSense:
         cmd = host_command()
         if pathlib.Path(cmd[0]).name.lower() == 'viiperhost.exe':
             _cleanup_orphan_hosts(self.log)
+        self._check_cancel(cancel)
         self.proc = subprocess.Popen(cmd + [str(os.getpid())], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                      stdin=subprocess.DEVNULL, creationflags=0x08000000, cwd=str(ROOT), env=env)
-        line = self.proc.stdout.readline().decode('ascii', 'replace').split()
-        if len(line) != 2 or line[0] != 'PORT':
-            self.close(); raise RuntimeError('虚拟 PS5 手柄宿主程序（VIIPERHost）没有启动')
-        self.sock = socket.create_connection(('127.0.0.1', int(line[1])), timeout=10)
-        self.sock.settimeout(None); self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            self._connect(self.proc.stdout, cancel, port_timeout)
+        except Exception:
+            self.close(abort=True)
+            raise
+
+    def _connect(self, stdout, cancel, port_timeout):
+        received = threading.Event()
+        line = []
+
+        def read_port():
+            try:
+                line.extend(stdout.readline(128).decode('ascii', 'replace').split())
+            except (OSError, ValueError):
+                pass
+            finally:
+                received.set()
+
+        # Killing this host closes the pipe even if it never wrote a newline.
+        threading.Thread(target=read_port, name='VIIPERHost-port', daemon=True).start()
+        if not self._wait_startup(received, cancel, port_timeout):
+            raise RuntimeError('VIIPERHost 启动超时，未收到 PORT')
+        if len(line) != 2 or line[0] != 'PORT' or not line[1].isdigit() or not 0 < int(line[1]) <= 65535:
+            raise RuntimeError('虚拟 PS5 手柄宿主程序（VIIPERHost）没有启动')
+        self.sock = socket.create_connection(('127.0.0.1', int(line[1])), timeout=1)
+        self.sock.settimeout(0.25); self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.reader = threading.Thread(target=self._read_loop, daemon=True); self.reader.start()
-        if not self.ready.wait(15) or self.error:
+        if not self._wait_startup(self._startup, cancel, 15) or not self.ready.is_set() or self.error:
             err = self.error or '虚拟 PS5 手柄创建超时'
             logs = [line for _, line in self.logs]
             message = startup_error(err, logs)
@@ -241,7 +338,6 @@ class VirtualDualSense:
                 self.log(f'虚拟 PS5 手柄启动失败（VIIPERHost）：{err}')
                 for line in logs:
                     self.log(line)
-            self.close()
             raise RuntimeError(message)
 
     # gate[side] = raw threshold (0..255) or None. While set, the game sees that trigger as fully
@@ -274,6 +370,9 @@ class VirtualDualSense:
     def forward(self, report):
         # Flush button, trigger and touch-contact edges immediately. Byte 7 is a
         # rolling packet counter, so including it would defeat motion throttling.
+        if self._closing.is_set():
+            return
+        self.check_health()
         now = time.perf_counter()
         context = self.bike_context
         bike = context() if context is not None else 'other'
@@ -283,8 +382,12 @@ class VirtualDualSense:
         else:
             self._gate_pull.clear()
             self._gate_down.update(L=False, R=False)
-        stick_key = bytes(report[1:5])
-        ctrl_key = (report[5:7], report[8:11], report[33] & 0x80, report[37] & 0x80)
+        stick_key = bytes(report[1:7])
+        # 数字位和扳机起止、门控及半程边沿立即发送。其余模拟变化按摇杆节奏合并。
+        ctrl_key = (report[8] & 0xF0, HAT_TO_DPAD.get(report[8] & 15, 0), report[9], report[10] & 7,
+                    report[33] & 0x80, report[37] & 0x80,
+                    report[5] > 0, report[5] > 8, report[5] >= 128,
+                    report[6] > 0, report[6] > 8, report[6] >= 128)
         dt = now - getattr(self, '_last_fw', 0.0)
         if ctrl_key == getattr(self, '_last_ctrl', None):
             if stick_key == getattr(self, '_last_stick', None) and dt < 0.004:
@@ -294,8 +397,15 @@ class VirtualDualSense:
         state = asb_input(report)
         try:
             with self.send_lock:
-                self.sock.sendall(b'I' + struct.pack('<H', len(state)) + state)
-        except Exception:
+                sock = self.sock
+                if sock is None:
+                    raise ConnectionError('宿主程序未连接')
+                sock.sendall(b'I' + struct.pack('<H', len(state)) + state)
+        except OSError as exc:
+            if self._closing.is_set():
+                return
+            self._fail('发送输入超时' if isinstance(exc, socket.timeout) else f'发送输入失败：{exc}')
+            self.check_health()
             return
         self._last_stick = stick_key; self._last_ctrl = ctrl_key; self._last_fw = now
         levels = (report[5] / 255, report[6] / 255)
@@ -316,7 +426,10 @@ class VirtualDualSense:
         with self.lock:
             return self.rumble, self.compat_rumble, self.color
 
-    def close(self):
+    def close(self, abort=False):
+        with self.lock:
+            self._closing.set()
+            self.ready.clear()
         try:
             if self.sock is not None:
                 try:
@@ -327,10 +440,14 @@ class VirtualDualSense:
         except Exception:
             pass
         self.sock = None
-        if self.proc is not None:
+        proc, self.proc = self.proc, None
+        if proc is not None:
             try:
-                self.proc.wait(5)
-            except Exception:
-                _kill_process_tree(self.proc.pid)
-                self.proc.kill()
-            self.proc = None
+                proc.wait(0 if abort else 5)
+            except (subprocess.TimeoutExpired, TimeoutError, OSError):
+                _kill_process_tree(proc.pid)
+                try:
+                    proc.kill()
+                    proc.wait(1)
+                except (subprocess.TimeoutExpired, TimeoutError, OSError):
+                    self.log('无法确认 VIIPERHost 已退出。')

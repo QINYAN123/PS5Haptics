@@ -258,6 +258,7 @@ class Isolation:
         self.log = log; self.receipt = None; self.path = ROOT / 'isolation-restore.json'
         from deps import hidhide_cli
         self.cli = hidhide_cli()
+        self._lock = threading.Lock()
 
     def hh(self, *args):
         # HidHideCLI occasionally stalls while Windows re-enumerates the pad: short timeout, retry.
@@ -321,10 +322,30 @@ class Isolation:
         try:
             self.hh(*args, '--cloak-on')
         except TimeoutError as exc:
-            self.path.unlink(missing_ok=True)
-            self.receipt = None
+            # 命令可能已执行，必须凭回执撤销后才能降级。
             raise IsolationUnavailable(str(exc)) from exc
         self.log(f'已对游戏隐藏真手柄（{len(own)} 个接口）')
+
+    def rebind(self, pad_path):
+        import hid
+        from ds_hid import VID
+        with self._lock:
+            if not self.receipt:
+                raise IsolationUnavailable('接管已停止')
+            paths = collection_paths(pad_path, hid.enumerate(VID, 0))
+            if not paths:
+                raise IsolationUnavailable('无法确认重连手柄的 HID 接口')
+            before = self.hh('--dev-list').lower()
+            added = [d for d in paths if d.lower() not in before]
+            if not added:
+                return
+            devices = list(dict.fromkeys(self.receipt['devices'] + added))
+            updated = dict(self.receipt, devices=devices)
+            tmp = self.path.with_suffix('.tmp')
+            tmp.write_text(json.dumps(updated, ensure_ascii=False, indent=2), 'utf8')
+            tmp.replace(self.path)
+            self.receipt = updated
+            self.hh(*(arg for d in added for arg in ('--dev-hide', d)))
 
     def restore_receipt(self, rc):
         args = []
@@ -338,12 +359,25 @@ class Isolation:
             args += ['--inv-on']
         if args:
             self.hh(*args)
+            # CLI success alone does not mean the driver applied the change.
+            state = self.hh('--inv-state', '--cloak-state', '--dev-list', '--app-list').casefold()
+            remaining = [p for key in ('devices', 'apps') for p in rc.get(key, [])
+                         if re.search(r'(?:^|["\s])' + re.escape(p.casefold()) + r'(?=$|["\s])', state)]
+            if remaining:
+                raise RuntimeError('HidHide 仍有未撤销的隐藏或应用记录，已保留恢复回执：' + '、'.join(remaining))
+            flags = set(state.split())
+            cloak = '--cloak-off' if rc.get('restore_cloak_off') else '--cloak-on'
+            inverse = '--inv-on' if rc.get('restore_inv_on') else '--inv-off'
+            if (not flags or ('restore_cloak_off' in rc and cloak not in flags)
+                    or ('restore_inv_on' in rc and inverse not in flags)):
+                raise RuntimeError('无法确认 HidHide 状态已恢复，已保留恢复回执')
         self.path.unlink(missing_ok=True)
 
     def close(self):
-        if self.receipt:
-            self.restore_receipt(self.receipt); self.receipt = None
-            self.log('已恢复真手柄的可见性')
+        with self._lock:
+            if self.receipt:
+                self.restore_receipt(self.receipt); self.receipt = None
+                self.log('已恢复真手柄的可见性')
 
 
 def repair_pad(log=print):
@@ -368,8 +402,8 @@ def repair_pad(log=print):
             done.append(f'取消隐藏 {len(pads)} 个手柄接口')
         if not [d for d in hidden if d not in pads]:           # 3) cloak off only if nothing else is hidden
             iso.hh('--cloak-off')
-    r = subprocess.run(['taskkill', '/F', '/IM', 'VIIPERHost.exe'], capture_output=True, text=True, creationflags=NOWIN)
-    if r.returncode == 0:                                   # 4) leftover virtual-pad host from a crash
+    from xds import _cleanup_orphan_hosts
+    if _cleanup_orphan_hosts(log):
         done.append('关闭了残留的虚拟手柄')
     return '、'.join(done) if done else '没有发现需要修复的地方'
 

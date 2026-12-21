@@ -81,7 +81,7 @@ class SpeakerTests(unittest.TestCase):
             h = DualSenseHID.__new__(DualSenseHID)
             h.pid = pid
             h.lock = __import__('threading').Lock()
-            h.dev = type('Dev', (), {'write': lambda _self, data: sent.append(bytes(data))})()
+            h.dev = type('Dev', (), {'write': lambda _self, data: sent.append(bytes(data)) or len(data)})()
             self.assertEqual(h.is_edge, exp_edge)
             h.enable_speaker()
             pkt = sent[-1]

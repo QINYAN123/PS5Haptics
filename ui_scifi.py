@@ -690,6 +690,57 @@ def other_fullscreen(own_hwnd=0, *, hwnd=None):
         return False
 
 
+def _find_pbz_log(results, quiet):
+    try:
+        from sysfix import find_pbz_log_dir
+        directory = find_pbz_log_dir()
+    except Exception:
+        directory = None
+    results.put((directory, quiet))
+
+
+class _RunnerTransitions:
+    """Only the Tk thread schedules starts, repairs and process changes."""
+    def __init__(self, root, running, stop):
+        self.root, self.running, self.stop = root, running, stop
+        self.pending = self.repair = None
+        self.closing = False
+
+    def busy(self):
+        return self.closing or self.pending is not None or self.repair is not None
+
+    def request(self, action):
+        if self.busy():
+            return
+        self.pending = action
+        self.stop()
+        self._poll()
+
+    def close(self):
+        if self.closing:
+            return
+        polling = self.pending is not None or self.repair is not None
+        self.closing = True
+        self.pending = self.root.destroy
+        self.stop()
+        if not polling:
+            self._poll()
+
+    def start_repair(self, work):
+        self.repair = threading.Thread(target=work, daemon=False)
+        self.repair.start()
+        self._poll()
+
+    def _poll(self):
+        if self.running() or (self.repair is not None and self.repair.is_alive()):
+            self.root.after(100, self._poll)
+            return
+        self.repair = None
+        action, self.pending = self.pending, None
+        if action is not None:
+            action()
+
+
 def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     global ZH
     ZH = i18n.ui_font()                    # Korean / Japanese / English need fonts with their glyphs
@@ -734,7 +785,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         'mode': tk.StringVar(value=cfg['mode']), 'fusion': tk.StringVar(value=FUSION_ALIAS.get(cfg['fusion'], cfg['fusion'])),
         'rumble_gain': tk.DoubleVar(value=cfg['rumble_gain'] * 100), 'speaker_mode': tk.StringVar(value={'仅大招/特殊技': '仅关键事件', '智能增强': '全部游戏声音'}.get(cfg['speaker_mode'], cfg['speaker_mode'])),
         'speaker_volume': tk.DoubleVar(value=cfg['speaker_volume'] * 100), 'speaker_gain': tk.DoubleVar(value=cfg.get('speaker_gain', 1.5) * 100),
-        'record_native': tk.BooleanVar(value=cfg.get('record_native', True)),
+        'record_native': tk.BooleanVar(value=cfg.get('record_native', False)),
         'event_fx': tk.BooleanVar(value=cfg.get('event_fx', True)), 'ww_vision': tk.BooleanVar(value=cfg.get('ww_vision', True)),
         'ww_skill_icons': tk.BooleanVar(value=cfg.get('ww_skill_icons', False)),
         'ww_skill_shadow': tk.BooleanVar(value=cfg.get('ww_skill_shadow', False)),
@@ -805,6 +856,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     def collect():
         for k, v in V.items():
             cfg[k] = v.get() / 100 if k in PCT else v.get()
+        cfg.pop('voice_gate', None)  # 旧开关已迁移到场景，允许用户重新开启
         cfg['scenes'] = {sc: {k: (v.get() / 100 if k in PCT else v.get()) for k, v in SV[sc].items()} for sc in SCENES}
         sc = V['scene'].get()
         cfg.update(cfg['scenes'][sc]); cfg['scene'] = sc; cfg['haptic_style'] = STYLE_OF[sc]   # the active scene drives the run
@@ -813,47 +865,47 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     NEEDS = {'原生透传': ('usbip', 'hidhide'), '接管': ('hidhide', 'vigem'), 'Xbox': ('hidhide', 'vigem'), '普通': ()}
 
     def start():
-        if running(): return
+        if transitions.busy() or running(): return
         hide_error()
         if not pad['demo'] and pad['state'] in (None, 'bluetooth') and pad['known']:
             show_error(next_step(False, pad['state'], [])[0]); return
+        collect()
+        r = runner_cls(cfg, msgs.put)
+        if not demo_mode:
+            r.prepare()
+        mode = r.start_cfg.get('mode')
         try:
             import deps
-            miss = [m for m in deps.missing() if m[0] in NEEDS.get(SC('mode'), ())]
+            miss = [m for m in deps.missing() if m[0] in NEEDS.get(mode, ())]
         except Exception:
             miss = []
         if miss:
-            msgs.put('「' + SC('mode') + '」需要先安装：' + '、'.join(m[1] for m in miss) + '。正在打开依赖安装…')
+            msgs.put('「' + mode + '」需要先安装：' + '、'.join(m[1] for m in miss) + '。正在打开依赖安装…')
             install_deps(); return
         if V['pbz_fx'].get():
             pbz_check()
-        collect()
-        r = runner_cls(cfg, msgs.put); runner['r'] = r
-        runner['t'] = threading.Thread(target=r.run, daemon=True); runner['t'].start()
+        runner['r'] = r
+        runner['t'] = threading.Thread(target=r.run, daemon=False); runner['t'].start()
 
     def stop():
         if runner['r']: runner['r'].stop_ev.set()
+
+    transitions = _RunnerTransitions(root, running, stop)
 
     def toggle():
         stop() if running() else start()
 
     # settings that the running engine picks up live (within 0.5 s) vs the ones that need a restart
     RESTART_KEYS = {'mode': '连接方式', 'pbz_fx': '影之刃零事件特调', 'ww_fx': '鸣潮事件特调',
-                    'ww_vision': '鸣潮扳机', 'ww_skill_icons': '按技能图标就绪', 'ww_skill_shadow': '鸣潮识别对照记录', 'record_native': '录制调校数据', 'foreground_exe': '指定前台游戏',
+                    'ww_vision': '鸣潮扳机', 'ww_skill_icons': '按技能图标就绪', 'ww_skill_shadow': '鸣潮识别对照记录', 'foreground_exe': '指定前台游戏',
                     'pbz_log_dir': '事件日志目录'}
     live = {'job': None}
 
     def restart():
-        if not running():
-            start(); return
-        msgs.put('正在按新设置重启…'); stop()
-
-        def again(n=0):
-            if running() and n < 60:
-                root.after(100, lambda: again(n + 1))
-            else:
-                start()
-        again()
+        if transitions.busy(): return
+        if running():
+            msgs.put('正在按新设置重启…')
+        transitions.request(start)
 
     def apply_live(*_a):
         """Any setting changed: save it and hand it to the running engine (debounced)."""
@@ -865,7 +917,8 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
             collect()
             if running():
                 r = runner['r']; r.live_ver += 1
-                pend = [name for k, name in RESTART_KEYS.items() if r.start_cfg.get(k) != cfg.get(k)]
+                desired = r.effective(r.profile_key) if not demo_mode else cfg
+                pend = [name for k, name in RESTART_KEYS.items() if r.start_cfg.get(k) != desired.get(k)]
                 show_banner(pend)
             else:
                 show_banner([])
@@ -1008,7 +1061,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
 
     def finish():
         msgs.put('更新已就绪：软件将关闭并自动更新，完成后会重新打开。')
-        root.after(300, close)
+        root.after(300, transitions.close)
 
     for txt, fn, filled in (('忽略此版本', upd_skip, False), ('GitHub 下载', upd_manual, False), ('在线更新', upd_online, True), ('更新日志', upd_notes, False)):
         NeonButton(ubar, txt, fn, w=118 if filled else 112, h=30, size=10, color=GREEN, bg=UB, filled=filled).pack(side='right', padx=(0, px(8)), pady=px(4))
@@ -1076,20 +1129,17 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         webbrowser.open(url)
     def set_language(code):
         """Save the language and restart the app (the whole UI is built in that language)."""
-        if code == i18n.LANG:
+        if transitions.busy() or code == i18n.LANG:
             return
         cfg['lang'] = code; save_cfg(cfg)
         msgs.put('切换语言后软件会自动重启。')
 
         def relaunch():
             import subprocess, sys as _s
-            stop()
-            if runner['t']:
-                runner['t'].join(8)                  # takeover: give the real pad back first
             cmd = [_s.executable] + _s.argv[1:] if getattr(_s, 'frozen', False) else [_s.executable, os.path.abspath(_s.argv[0])] + _s.argv[1:]
             subprocess.Popen(cmd, cwd=os.getcwd())
             root.destroy()
-        root.after(300, relaunch)
+        transitions.request(relaunch)
     for tag, key, url in (('lnk_gh', 'gh', about.GITHUB_URL), ('lnk_bili', 'bili', about.BILIBILI_URL)):
         side.tag_bind(tag, '<Button-1>', lambda e, u=url: open_link(u))
         # recolour only (a full redraw would recreate the item under the pointer -> Enter/Leave loop)
@@ -1302,12 +1352,12 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
              highlightthickness=1, highlightbackground=LINE2, highlightcolor=CYAN).pack(side='left', padx=px(12), ipady=px(4))
     pbz_lb = tk.Label(p.body, text='', bg=PANEL, fg=FAINT, font=(ZH, 9), anchor='w')
 
+    pbz_results = queue.SimpleQueue()
+
     def pbz_auto(quiet=False):
-        try:
-            from sysfix import find_pbz_log_dir
-            d = find_pbz_log_dir()
-        except Exception:
-            d = None
+        threading.Thread(target=_find_pbz_log, args=(pbz_results, quiet), daemon=True).start()
+
+    def show_pbz_result(d, quiet):
         if d:
             if not quiet:
                 V['pbz_log_dir'].set(str(d)); msgs.put('找到影之刃零事件日志目录：' + str(d))
@@ -1427,7 +1477,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     NeonButton(fr, '一键安装事件 mod', pbz_install, w=160, h=32, size=10, color=MAG).pack(side='left', padx=px(8))
     NeonButton(fr, '重新检测', pbz_check, w=100, h=32, size=10).pack(side='left')
     root.after(1500, pbz_check)
-    root.after(1200, lambda: threading.Thread(target=lambda: pbz_auto(quiet=True), daemon=True).start())
+    root.after(1200, lambda: pbz_auto(quiet=True))
 
     SCENE_INFO = {
         '游戏': (CYAN, 'impact', '玩游戏：只把打击、碰撞、爆炸变成触感；支持 PS5 手柄的游戏保留原生扳机和音圈；鸣潮、影之刃零有专属适配。'),
@@ -2790,20 +2840,17 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
 
     def repair_pad_ui():
         """Crash left the controller hidden / unrecognised: stop, undo every hide, close a leftover virtual pad."""
+        if transitions.busy(): return
         msgs.put('正在修复手柄…'); hide_error()
-        if running():
-            stop()
 
         def work():
             try:
-                if runner['t']:
-                    runner['t'].join(10)                         # takeover gives the real pad back first
                 from takeover import repair_pad
                 res = repair_pad(msgs.put)
                 msgs.put('修复手柄完成：' + res + '。如果游戏已经开着，请把手柄拔掉重插或重启游戏。')
             except Exception as exc:
                 msgs.put('修复手柄失败：' + str(exc))
-        threading.Thread(target=work, daemon=True).start()
+        transitions.request(lambda: transitions.start_repair(work))
     NeonButton(fr, '修复手柄', repair_pad_ui, w=110, h=32, size=10, color=GREEN).pack(side='left', padx=px(8))
     tk.Label(p.body, text='崩溃后手柄插上去电脑或游戏识别不到时，点「修复手柄」：取消对游戏的隐藏、关闭残留的虚拟手柄。软件每次打开也会自动检查一次。',
              bg=PANEL, fg=DIM, font=(ZH, 9), anchor='w', justify='left', wraplength=px(900)).pack(fill='x', pady=(px(8), 0))
@@ -2937,6 +2984,8 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     def pump():
         tick['n'] += 1; slow = tick['n'] % 4 == 0
         # The worker can finish after the window closes. Only the GUI thread touches Tk.
+        while not pbz_results.empty():
+            show_pbz_result(*pbz_results.get())
         while not system_results.empty():
             result = system_results.get()
             if isinstance(result, str):
@@ -2998,23 +3047,26 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
             fast_part(run, s, reschedule=False)
             rum = s.get('rumble', (0.0, 0.0))
             lvl_lb.configure(text=f"OUT {s.get('level', 0.0):4.2f}   NATIVE {max(rum):4.2f}" if run else 'STANDBY')
-            m = r.start_cfg.get('mode', '') if run else SC('mode')
-            info['工作方式'].set(m + ('（运行中）' if run else '（未启动）'), GREEN if run else DIM)
-            info['声源'].set(('⚠ 截不到游戏声音（关闭空间音效/独占模式）  ' if s.get('silent') else '') + (s.get('source') or '—') + ('  ·  声音触感已抑制' if s.get('voice_closed') else ''),
+            current = r.cfg if run and not demo_mode else cfg
+            m = s.get('mode', r.start_cfg.get('mode', '')) if run else SC('mode')
+            status = '（停止中）' if stopping else '（运行中）' if run else '（未启动）'
+            info['工作方式'].set(m + status + ('  ·  录制中' if s.get('record_native') else ''), AMBER if stopping else GREEN if run else DIM)
+            info['声源'].set(('⚠ 截不到游戏声音（关闭空间音效/独占模式）  ' if s.get('silent') else '') + (s.get('source') or '—') + ('  ·  声音触感已抑制' if s.get('voice_closed') else '  ·  人声门控已开' if s.get('voice_gate') else ''),
                            MAG if s.get('silent') else TEXT)
             vp = s.get('vpad')
             info['虚拟手柄'].set(f'输入转发 {vp[0]}  ·  反馈包 {vp[1]}' if vp else '—', CYAN if vp else DIM)
             spv = s.get('speaker', 0.0)
-            info['扬声器'].set(('关闭' if cfg.get('speaker_mode') == '关闭' else f"{s.get('spk_eff') or cfg.get('speaker_mode')}"
-                               f"{'（游戏没用手柄扬声器，自动全部游戏声）' if cfg.get('speaker_mode') == '特殊事件' and s.get('spk_eff') == '全部游戏声' else ''}  ·  电平 {'▮' * int(min(1, spv) * 12):<12} {spv:.2f}  ·  延迟 {s.get('lag_ms', 0)} ms  ·  断流 {s.get('xruns', 0)}") if run else '—',
+            info['扬声器'].set(('关闭' if current.get('speaker_mode') == '关闭' else f"{s.get('spk_eff') or current.get('speaker_mode')}"
+                               f"{'（游戏没用手柄扬声器，自动全部游戏声）' if current.get('speaker_mode') == '特殊事件' and s.get('spk_eff') == '全部游戏声' else ''}  ·  电平 {'▮' * int(min(1, spv) * 12):<12} {spv:.2f}  ·  延迟 {s.get('lag_ms', 0)} ms  ·  断流 {s.get('xruns', 0)}") if run else '—',
                              CYAN if spv > 0.02 else DIM)
-            scn = cfg.get('scene', '游戏') if run else V['scene'].get()
-            gain_v = cfg.get('speaker_gain', 1.5) if run else SC('speaker_gain') / 100
-            info['场景'].set(f"{scn}  ·  扬声器 {cfg.get('speaker_mode', '') if run else SC('speaker_mode')}"
+            scn = current.get('scene', '游戏') if run else V['scene'].get()
+            gain_v = current.get('speaker_gain', 1.5) if run else SC('speaker_gain') / 100
+            info['场景'].set(f"{scn}  ·  扬声器 {current.get('speaker_mode', '') if run else SC('speaker_mode')}"
                              f"（{gain_v:.1f}x）", CYAN)
-            info['游戏专属'].set(s.get('profile') or '无（通用）', GREEN if s.get('profile') else DIM)
+            info['游戏专属'].set(s.get('user_profile') or s.get('profile') or '无（通用）', GREEN if s.get('user_profile') or s.get('profile') else DIM)
             info['前台'].set(('工作中' if s.get('active') else '等待目标游戏到前台') if run else '—', TEXT if s.get('active') else AMBER)
-            info['丢块'].set(str(s.get('late', 0)) if run else '—', MAG if s.get('late', 0) > 50 else TEXT)
+            dropped = s.get('late', 0) + s.get('proc_dropped', 0)
+            info['丢块'].set(str(dropped) if run else '—', MAG if dropped > 50 else TEXT)
             ww = s.get('ww')
             if s.get('profile') and not p_ww.winfo_ismapped():     # only while that game is in front
                 p_ww.pack(side='right', fill='y', padx=(px(10), 0), after=p_ev)
@@ -3062,12 +3114,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
 
     root.after(50, draw_foot)
 
-    def close():
-        stop()
-        if runner['t']:
-            runner['t'].join(8)          # takeover needs a moment to un-hide the real pad
-        root.destroy()
-    root.protocol('WM_DELETE_WINDOW', close); pump()
+    root.protocol('WM_DELETE_WINDOW', transitions.close); pump()
     add_log('就绪。PS5 手柄请用 USB 线或 DS5Dongle 接收器（测试版）连接，然后点右上角「启动」。')
     root.after(800, lambda: check_system(auto=True))
     return root

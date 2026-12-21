@@ -183,7 +183,7 @@ def test_input_filter():
 
 class FakeDev:
     def __init__(self): self.sent = []
-    def write(self, b): self.sent.append(bytes(b))
+    def write(self, b): self.sent.append(bytes(b)); return len(b)
     def get_feature_report(self, rid, n):
         b = bytearray(64); b[0] = rid; b[1:12] = b'Jun  5 2023'; b[12:20] = b'12:34:56'
         b[24:28] = (0x01020304).to_bytes(4, 'little'); b[28:32] = (0x0A0B0C0D).to_bytes(4, 'little'); b[44:46] = (0x0123).to_bytes(2, 'little')
@@ -381,7 +381,7 @@ def test_hidhide_inverse():
     from takeover import Isolation
     pad = r'HID\VID_054C&PID_0CE6&MI_03\7&1&0&0000'
     for state, restored in (('--inv-on', True), ('--inv-off', False)):
-        iso = Isolation.__new__(Isolation); logs = []; calls = []
+        iso = Isolation(lambda _: None); logs = []; calls = []
         iso.log = logs.append; iso.receipt = None
         iso.path = pathlib.Path(tempfile.mkdtemp()) / 'r.json'
         iso.cli = pathlib.Path(__file__)                       # "installed"
@@ -399,7 +399,8 @@ def test_hidhide_inverse():
         assert ('--inv-off' in change) == restored and '--cloak-on' in change and '--dev-hide' in change
         assert json.loads(iso.path.read_text('utf8'))['restore_inv_on'] is restored      # survives a crash
         iso.close()
-        assert ('--inv-on' in calls[-1]) == restored and '--dev-unhide' in calls[-1] and not iso.path.exists()
+        assert ('--inv-on' in calls[-2]) == restored and '--dev-unhide' in calls[-2] and not iso.path.exists()
+        assert '--dev-list' in calls[-1]
         assert any('反向' in m for m in logs) == restored
 
 
@@ -500,7 +501,7 @@ def test_game_profiles():
     assert r.profile_for('foo.exe')['name'] == '某游戏' and r.profile_for('bar.exe') is None and r.profile_for('') is None
     eff = r.effective('foo.exe')
     assert eff['grip_gain'] == 0.4 and eff['trig_preset_R'] == '枪械扳机' and cfg['grip_gain'] == 1.0     # base untouched
-    assert r.effective('bar.exe') is cfg and r.effective('other.exe') is cfg
+    assert r.effective('bar.exe') == cfg and r.effective('other.exe') == cfg
     assert sorted(r.user_exes()) == ['bar.exe', 'foo.exe']
     cfg['scene'] = '影院'
     assert r.profile_for('foo.exe') is None                                   # films / music keep their own scene
@@ -675,7 +676,11 @@ def test_silent_source_releases_audio_triggers(scene="游戏", suppress=False, r
     hid.last = (None, None)
     hid.reopen_count = 0
     if retry_release:
-        hid.set_triggers.side_effect = [False, True]
+        attempts = []
+        def retry(*args, **kwargs):
+            attempts.append(clock[0])
+            return len(attempts) > 1
+        hid.set_triggers.side_effect = retry
     hid.poll_input.return_value = (0.5, 0.5)
     hid.buttons.last_action = -100.
     hid.buttons.drain.return_value = ()
@@ -696,6 +701,7 @@ def test_silent_source_releases_audio_triggers(scene="游戏", suppress=False, r
     effects = [args[0][0][0] for args in hid.set_triggers.call_args_list]
     if retry_release:
         assert effects == [app.effect_off()[0]] * 2, effects
+        assert 0.09 <= attempts[1] - attempts[0] <= 0.15
     elif reconnect:
         assert effects[-2:] == [app.effect_off()[0]] * 2, effects
     elif suppress:
@@ -851,7 +857,7 @@ def test_hidhide_uses_opened_pad_before_broad_discovery():
     other = prefix + r'01#8&bbbb&0&0000#{guid}'
     rows = [{'path': path.encode()} for path in (pad, sibling, other)]
     assert len(collection_paths(pad, rows)) == 2
-    iso = Isolation.__new__(Isolation)
+    iso = Isolation(lambda _: None)
     iso.cli = Path(__file__)
     iso.log = Mock()
     iso.receipt = None
@@ -862,6 +868,15 @@ def test_hidhide_uses_opened_pad_before_broad_discovery():
         assert len(iso.receipt['devices']) == 2
         assert all('aaaa' in item for item in iso.receipt['devices'])
         assert all('--dev-gaming' not in call.args for call in iso.hh.call_args_list)
+        iso.hh = Mock(return_value='')
+        iso.rebind(other)
+        assert len(iso.receipt['devices']) == 3
+        assert 'bbbb' in iso.path.read_text('utf8')
+        assert '--dev-hide' in iso.hh.call_args.args
+        iso.hh.return_value = '--cloak-off --inv-off'
+        iso.close()
+        assert iso.hh.call_args_list[-2].args.count('--dev-unhide') == 3
+        assert '--dev-list' in iso.hh.call_args.args
 
 
 def test_volume():
@@ -944,6 +959,7 @@ def test_game_music_gate():
 def test_scene_suppression():
     from voice_gate import suppression_enabled
     assert not suppression_enabled({'voice_gate': False})
+    assert not suppression_enabled({'voice_gate': False, 'scenes': {'游戏': {'suppress_background': True}}})
     for scene in ('游戏', '影院', '音乐'):
         defaults = dict(scene=scene, suppress_background=True)
         assert suppression_enabled(defaults) == (scene == '游戏')
@@ -1681,7 +1697,13 @@ def test_v2333_speaker_edge_and_manual_gain():
 
     out_inst = FakeOut()
     fake_vol = Mock()
-    fake_vol.gain.return_value = 3.5
+    def gain():
+        # A second UI change lands after the poll selected its config.
+        if runner.live_ver == 1:
+            runner.base['speaker_gain'] = 1.0
+            runner.live_ver += 1
+        return 3.5
+    fake_vol.gain.side_effect = gain
 
     t = np.arange(2 * app.HOP) / app.RATE
     tone = (0.05 * np.sin(2 * np.pi * 1000 * t)).astype(np.float32)
@@ -1692,8 +1714,7 @@ def test_v2333_speaker_edge_and_manual_gain():
         clock[0] += 0.25
         blk_idx[0] += 1
         if blk_idx[0] == 5:
-            runner.base['speaker_gain'] = 1.0
-            runner.cfg['speaker_gain'] = 1.0
+            runner.base['speaker_gain'] = 1.5
             runner.live_ver += 1
         if blk_idx[0] >= 12:
             runner.stop_ev.set()
@@ -1721,6 +1742,8 @@ def test_v2333_speaker_edge_and_manual_gain():
     # while grip peak IS scaled by ep_gain=3.5 -> 0.05 * 3.5 = 0.175.
     assert abs(fed_spk_peaks[1] - 0.05) < 0.005, fed_spk_peaks
     assert abs(fed_grip_peaks[1] - 0.175) < 0.01, fed_grip_peaks
+    # Both snapshots must be applied, including the one published mid-poll.
+    assert any(abs(v - 0.0375) < 0.004 for v in fed_spk_peaks), fed_spk_peaks
     # After hot reload to gain=1.0 -> speaker peak drops to 0.025.
     assert abs(fed_spk_peaks[-1] - 0.025) < 0.005, fed_spk_peaks
 
@@ -1996,31 +2019,54 @@ def test_v2336_github_issue_fixes():
                 raise OSError('device re-enumerating')
             self.p = p
         def set_nonblocking(self, _): pass
-        def read(self, *_a): return []
+        def get_serial_number_string(self): return 'pad-a'
+        def read(self, *_a): return ds_hid.NEUTRAL_INPUT
         def close(self): pass
 
     h = ds_hid.DualSenseHID.__new__(ds_hid.DualSenseHID)
+    h.identity = 'pad-a'; h.on_path_change = Mock()
     h.dev = _FakeHidDev(); h.path = b'phys_old'; h.pid = ds_hid.PID_DUALSENSE
     h.lock = threading.Lock(); h.reader_stop = threading.Event()
     h.last = ('x', 'y'); h.last_write = 1.0; h.reopen_count = 0
     with patch.object(h.reader_stop, 'wait', return_value=False), \
-            patch.object(ds_hid, 'find_path', return_value=(b'phys_new', ds_hid.PID_DUALSENSE)), \
+            patch.object(ds_hid.hid, 'enumerate', return_value=[dict(path=b'phys_new', product_id=h.pid)]), \
             patch.object(ds_hid.hid, 'device', side_effect=_FakeHidDev):
         assert h._reopen_reader() is True
+    h.on_path_change.assert_called_once_with(b'phys_new')
     assert h.path == b'phys_new' and h.reopen_count == 1 and h.last == (None, None)
 
     # 2) Issue #9 & #7: clean up orphan VIIPERHost processes and kill process tree on slow shutdown.
     logs = []
-    with patch('proc_loopback.find_pids', return_value={'viiperhost.exe'}), \
-            patch.object(xds.subprocess, 'run') as mock_run, \
-            patch.object(xds.time, 'sleep'):
-        assert xds._cleanup_orphan_hosts(logs.append) is True
-        mock_run.assert_called_once()
-        assert '/IM' in mock_run.call_args.args[0] and 'VIIPERHost.exe' in mock_run.call_args.args[0]
+    import psutil
+    exe = str(pathlib.Path(__file__).parent / 'bin' / 'VIIPERHost.exe')
+    orphan, active, unknown = Mock(), Mock(), Mock()
+    for pid, proc in enumerate((orphan, active, unknown), 100):
+        proc.info = {'name': 'VIIPERHost.exe'}
+        proc.exe.return_value = exe
+        proc.ppid.return_value = pid
+        proc.cmdline.return_value = [exe, str(pid)]
+    worker, unrelated = Mock(), Mock()
+    worker.exe.return_value = exe
+    unrelated.exe.return_value = str(pathlib.Path(exe).with_name('other.exe'))
+    orphan.children.return_value = [worker, unrelated]
+    unknown.exe.side_effect = psutil.AccessDenied()
+    with patch('psutil.process_iter', return_value=[orphan, active, unknown]), \
+            patch('psutil.pid_exists', side_effect=lambda pid: pid != 100), \
+            patch.object(xds, 'host_command', return_value=[exe]), \
+            patch.object(xds.subprocess, 'run') as mock_run, patch.object(xds.time, 'sleep'):
+        assert xds._cleanup_orphan_hosts(logs.append)
+        mock_run.assert_not_called()
+        orphan.kill.assert_called_once()
+        worker.kill.assert_called_once()
+        orphan.wait.assert_called_once()
+        worker.wait.assert_called_once()
+        unrelated.kill.assert_not_called()
+        active.kill.assert_not_called()
+        unknown.kill.assert_not_called()
 
-    vp = xds.VirtualDualSense()
+    vp = xds.VirtualDualSense(logs.append)
     fake_sock = Mock()
-    fake_proc = Mock(); fake_proc.pid = 42424; fake_proc.wait.side_effect = TimeoutError('hung')
+    fake_proc = Mock(); fake_proc.pid = 42424; fake_proc.wait.side_effect = [TimeoutError('hung'), 0]
     vp.sock = fake_sock; vp.proc = fake_proc
     with patch.object(xds, '_kill_process_tree') as mock_kill_tree:
         vp.close()
@@ -2028,6 +2074,7 @@ def test_v2336_github_issue_fixes():
     fake_sock.close.assert_called_once()
     mock_kill_tree.assert_called_once_with(42424)
     fake_proc.kill.assert_called_once()
+    assert fake_proc.wait.call_count == 2
 
     # 3) Issue #11: smooth fade-out on partial PadSpeakerTap underrun & fade-in after backlog trim; HapticOut MAX_FRAMES=6720.
     assert ds_audio.HapticOut.MAX_FRAMES == 6720
@@ -2077,7 +2124,7 @@ def test_v2336_github_issue_fixes():
         except LookupError:
             pass
 
-    # 5) Issue #4: HidHide timeout during --cloak-on falls back cleanly as IsolationUnavailable and clears receipt.
+    # 超时可能发生在隐藏已经生效之后，恢复成功前保留回执。
     with TemporaryDirectory() as tmp:
         iso = Isolation(logs.append)
         iso.path = pathlib.Path(tmp) / 'isolation-restore.json'
@@ -2088,7 +2135,18 @@ def test_v2336_github_issue_fixes():
                 raise AssertionError('expected IsolationUnavailable')
             except IsolationUnavailable:
                 pass
-        assert not iso.path.exists() and iso.receipt is None
+        assert iso.path.exists() and iso.receipt['devices']
+        hidden = set(iso.receipt['devices'])
+        def restore(*args):
+            if '--dev-list' in args:
+                return '--cloak-off --inv-off'
+            assert '--cloak-off' in args
+            for i, arg in enumerate(args):
+                if arg == '--dev-unhide':
+                    hidden.remove(args[i+1])
+        with patch.object(iso, 'hh', side_effect=restore):
+            iso.close()
+        assert not hidden and not iso.path.exists() and iso.receipt is None
 
 
 def test_trigger_short_write():
@@ -2101,7 +2159,7 @@ def test_trigger_short_write():
     h.reader = object()
     h.dev = FakeDev()
     off = effect_off()
-    for count in (-1, 0, 12):
+    for count in (None, -1, 0, 12):
         h.dev.write = lambda report: count
         assert not h.set_triggers(off, off)
         assert h.last == (None, None) and h.last_write == 0

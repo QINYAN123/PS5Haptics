@@ -187,6 +187,25 @@ def output_report(right=None, left=None):
     return bytes(b)
 
 
+RECONNECT_SECONDS = 12
+
+
+def _pad_identity(dev):
+    try:
+        serial = dev.get_serial_number_string()
+        if isinstance(serial, str) and serial.strip():
+            return serial.strip().casefold()
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
+        info = bytes(dev.get_feature_report(0x09, 20))
+        if len(info) >= 7 and info[0] == 9 and any(info[1:7]):
+            return info[1:7]
+    except (AttributeError, OSError, TypeError, ValueError):
+        pass
+    return None
+
+
 class DualSenseHID:
     def __init__(self):
         path, pid = find_path()
@@ -196,6 +215,9 @@ class DualSenseHID:
         self.dev.open_path(path)
         self.dev.set_nonblocking(True)
         self.pid = pid; self.path = path
+        self.identity = _pad_identity(self.dev)
+        self.on_path_change = None
+        self._first_report = None
         self.l2 = 0; self.r2 = 0
         self.last = (None, None); self.last_write = 0.0
         self.reopen_count = 0
@@ -206,13 +228,18 @@ class DualSenseHID:
         self.dpad = None                                 # D-pad hat 0..7 (0 = up, clockwise), None = released
         self.held = 0                                    # bits 0..3 square / cross / circle / triangle, 4 L1, 5 R1
 
+    def _write(self, report):
+        written = self.dev.write(report)
+        if written != len(report):
+            raise OSError(f'手柄报告写入不完整：{written}/{len(report)} 字节')
+
     def set_lightbar(self, r=0, g=0, b=255, player=0x04):
         """Light bar + player LED (they stay dark on PC until a program sets them)."""
         rep = bytearray(48); rep[0] = 0x02
         rep[2] = 0x04 | 0x10; rep[39] = 0x02; rep[42] = 0x02; rep[44] = player
         rep[45], rep[46], rep[47] = r, g, b
         with self.lock:
-            self.dev.write(bytes(rep))
+            self._write(bytes(rep))
         self.light = (r, g, b)
 
     def firmware_info(self):
@@ -245,7 +272,7 @@ class DualSenseHID:
         rep[8] = 0 if headset else 3 << 4     # output path: ch1/ch2 to the jack, or ch2 to the speaker
         rep[38] = max(0, min(7, int(preamp)))
         with self.lock:
-            self.dev.write(bytes(rep))
+            self._write(bytes(rep))
 
     def start_reader(self, on_report, log=lambda _: None):
         """Own all input reads in a thread; on_report(bytes) gets every 0x01 input report.
@@ -255,7 +282,10 @@ class DualSenseHID:
         def loop():
             while not self.reader_stop.is_set():
                 try:
-                    r = self.dev.read(64, 20)
+                    if self._first_report is not None:
+                        r, self._first_report = self._first_report, None
+                    else:
+                        r = self.dev.read(64, 20)
                 except (OSError, ValueError) as exc:
                     if self.reader_stop.is_set():
                         return
@@ -289,35 +319,53 @@ class DualSenseHID:
     def _reopen_reader(self):
         with self.lock:
             self.dev.close()
-        for attempt in range(35):
-            if self.reader_stop.wait(0.2):
+        deadline = time.monotonic() + RECONNECT_SECONDS
+        for attempt in range(RECONNECT_SECONDS * 5):
+            if self.reader_stop.wait(0.2) or time.monotonic() > deadline:
                 return False
             paths = [self.path]
-            if attempt >= 8:
+            if attempt >= 8 and self.identity:
                 try:
-                    cand_path, cand_pid = find_path()
-                    if cand_path and cand_pid == self.pid and cand_path != self.path:
-                        paths.append(cand_path)
-                except Exception:
+                    rows = hid.enumerate(VID, self.pid)
+                    paths.extend(d['path'] for d in rows if d['path'] != self.path
+                                 and d['product_id'] == self.pid and _rank(d) in (0, 1, 3))
+                except (OSError, ValueError):
                     pass
             for cand_path in paths:
                 candidate = hid.device()
                 try:
                     candidate.open_path(cand_path)
                     candidate.set_nonblocking(False)
-                    candidate.read(64, 20)
-                    with self.lock:
-                        if self.reader_stop.is_set():
-                            candidate.close()
-                            return False
-                        self.dev = candidate
-                        self.path = cand_path
-                        self.last = (None, None)
-                        self.last_write = 0.0
-                        self.reopen_count += 1
-                    return True
+                    if self.identity and _pad_identity(candidate) != self.identity:
+                        candidate.close()
+                        continue
+                    for _ in range(3):
+                        first = candidate.read(64, 20)
+                        if first and first[0] == 1 and len(first) >= 41:
+                            break
+                    else:
+                        candidate.close()
+                        continue
                 except (OSError, ValueError):
                     candidate.close()
+                    continue
+                try:
+                    if cand_path != self.path and self.on_path_change:
+                        self.on_path_change(cand_path)
+                except Exception:
+                    candidate.close()
+                    raise
+                with self.lock:
+                    if self.reader_stop.is_set():
+                        candidate.close()
+                        return False
+                    self.dev = candidate
+                    self.path = cand_path
+                    self._first_report = bytes(first)
+                    self.last = (None, None)
+                    self.last_write = 0.0
+                    self.reopen_count += 1
+                return True
         return False
 
     def poll_input(self, on_report=None):
@@ -345,11 +393,9 @@ class DualSenseHID:
                 return False
             report = output_report(right=right_effect, left=left_effect)
             try:
-                written = self.dev.write(report)
-                if written is not None and written < len(report):
-                    raise OSError(f'Incomplete trigger report: {written}/{len(report)} bytes')
+                self._write(report)
             except (OSError, ValueError):
-                if self.reader is None:
+                if self.reader is None and not force:
                     raise
                 return False
             # Keep the write and its cache update atomic with respect to reconnects.
@@ -358,10 +404,15 @@ class DualSenseHID:
             return True
 
     def release(self):
-        try:
-            self.set_triggers(effect_off(), effect_off(), force=True)
-        except Exception:
-            pass
+        for attempt in range(3):
+            try:
+                if self.set_triggers(effect_off(), effect_off(), force=True):
+                    return True
+            except (OSError, ValueError):
+                pass
+            if attempt < 2:
+                time.sleep(0.05)
+        return False
 
     def close(self):
         self.reader_stop.set()

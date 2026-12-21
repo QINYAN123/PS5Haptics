@@ -263,6 +263,7 @@ class ButtonMap:
         self.bindings = {}
         self.single_bindings = {}
         self.chord_bindings = {}
+        self._consumed = set()
         if isinstance(saved, dict):
             for source, target in saved.items():
                 parts = parse_source(source)
@@ -393,7 +394,11 @@ class ButtonMap:
                     down[k] = self._source_state(k, report, original_dirs, force_digital=k in _TRIGGERS)[0]
             if down[a] and down[b]:
                 active.append((src, target))
-                suppressed.add(a); suppressed.add(b)
+                self._consumed.add(src)
+            elif not down[a] and not down[b]:
+                self._consumed.discard(src)
+            if src in self._consumed:
+                suppressed.update((a, b))
         return active, suppressed
 
     def active_key_targets(self, report):
@@ -689,24 +694,24 @@ class KeyOutput:
             for target in sorted(desired - self._held):
                 events.append((target, True))
             self._held = desired
-        if events:
             self._q.put(events)
+
+    def _release_locked(self):
+        if self._held:
+            self._q.put([(target, False) for target in sorted(self._held)])
+            self._held.clear()
 
     def release_all(self):
         with self._lock:
-            if not self._held:
-                return
-            events = [(target, False) for target in sorted(self._held)]
-            self._held.clear()
-        self._q.put(events)
+            self._release_locked()
 
     def close(self):
-        self.release_all()
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-        self._q.put(None)
+            self._release_locked()
+            self._q.put(None)
         self._worker.join(1.0)
 
 

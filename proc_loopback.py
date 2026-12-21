@@ -111,9 +111,15 @@ class _Handler(COMObject):
     def __init__(self):
         super().__init__()
         self.done = threading.Event(); self.op = None
+        self.lock = threading.Lock()
+        self.abandoned = False
 
     def ActivateCompleted(self, op):
-        self.op = op; self.done.set()
+        with self.lock:
+            if not self.abandoned:
+                self.op = op
+            self.params = None
+            self.done.set()
         return 0
 
 
@@ -127,10 +133,13 @@ def _activate(pid):
     h = _Handler()
     hp = h.QueryInterface(IActivateAudioInterfaceCompletionHandler)
     op = c_void_p()
-    fn('VAD\\Process_Loopback', byref(IAudioClient._iid_), byref(pv), ctypes.cast(hp, c_void_p), byref(op))
-    if not h.done.wait(5):
-        raise TimeoutError('process loopback activation timed out')
+    # COM retains its handler until completion (comtypes pins it on AddRef).
+    # Keep the activation blob with it even if our wait times out.
+    h.params = (params, pv)
     try:
+        fn('VAD\\Process_Loopback', byref(IAudioClient._iid_), byref(pv), ctypes.cast(hp, c_void_p), byref(op))
+        if not h.done.wait(5):
+            raise TimeoutError('process loopback activation timed out')
         hr, unk = h.op.GetActivateResult()
         if hr != 0:
             raise OSError(f'process loopback activation failed 0x{hr & 0xFFFFFFFF:08X}')
@@ -139,11 +148,13 @@ def _activate(pid):
         # release everything activation handed us now, in this thread. The handler is a reference
         # cycle; if it kept the operation (which holds the audio client) the garbage collector would
         # free it later on whatever thread happens to run - that is how the engine crashed.
-        h.op = None
+        with h.lock:
+            h.abandoned = True
+            h.op = None
         if op.value:
             _release_raw(op.value)
-    _HANDLERS.append(h)              # completion handlers are tiny; keep them so GC never frees COM state
-    del _HANDLERS[:-64]
+        _HANDLERS.append(h)
+        del _HANDLERS[:-64]
     return client, (hp, params, pv)
 
 
@@ -160,10 +171,20 @@ class ProcessLoopback:
     """Use from one thread (COM initialised multithreaded here)."""
 
     def __init__(self, pid, ch=CH):
+        self.client = self.event = None
+        self._initialized = False
         try:
             comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+            self._initialized = True
         except OSError:
-            pass                                # thread already has COM (e.g. STA from comtypes import)
+            pass
+        try:
+            self._open(pid, ch)
+        except Exception:
+            self.close()
+            raise
+
+    def _open(self, pid, ch):
         self.client, self._keep = _activate(pid)
         self.ch = ch
         if ch == 2:
@@ -194,13 +215,16 @@ class ProcessLoopback:
         return np.concatenate(out) if out else np.zeros(0, np.float32)
 
     def close(self):
-        if self.client is None:
-            return
-        try: self.client.Stop()
-        except Exception: pass
-        self.capture = None; self.client = None; self._keep = None     # released here, in the owning thread
-        try: ctypes.windll.kernel32.CloseHandle(self.event)            # the event only after the client is gone
-        except Exception: pass
+        if self.client is not None:
+            try: self.client.Stop()
+            except Exception: pass
+        self.capture = self.client = self._keep = None
+        if self.event:
+            ctypes.windll.kernel32.CloseHandle(self.event)
+            self.event = None
+        if self._initialized:
+            self._initialized = False
+            comtypes.CoUninitialize()
 
 
 class _PE32(Structure):
@@ -351,6 +375,7 @@ class ProcSource(threading.Thread):
         self.key = None
         self.name = ''
         self.reattach = 0
+        self.dropped = 0
         self.max_gap = 0.0
         self.last_sound = 0.0
 
@@ -402,6 +427,7 @@ class ProcSource(threading.Thread):
             pass
         stream = None; current = None; request = self.request; retry_at = 0.0; check_at = 0.0; last_packet = time.monotonic()
         failed = set()
+        probe_at = 0.0
         try:
             while not self.stop_ev.is_set():
                 now = time.monotonic()
@@ -447,8 +473,9 @@ class ProcSource(threading.Thread):
                         self.last_sound = now
                     if self.request == request and (request[0] != 'auto' or self.sounding()):
                         try: self.q.put_nowait((self.key, self.name.lower(), samples))
-                        except _q.Full: pass
-                elif now - last_packet > 0.8:
+                        except _q.Full: self.dropped += 1
+                elif now - last_packet > 0.8 and now >= probe_at:
+                    probe_at = now + 0.4
                     # Wait longer when the game menu is genuinely silent, but reattach promptly if the game IS playing sound
                     # (e.g. stream recreated after alt-tab or mid-combat Wwise reset) without dropping self.key/route.
                     has_audio = _pid_has_audio(current[0]) if current else None

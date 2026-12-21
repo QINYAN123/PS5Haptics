@@ -22,6 +22,8 @@ def suppression_enabled(config, scene=None):
     scene = scene or config.get('scene', '游戏')
     scenes = config.get('scenes') or {}
     settings = scenes.get(scene, {})
+    if settings.get('voice_gate') is False or (scene == '游戏' and config.get('voice_gate') is False):
+        return False
     if 'suppress_background' in settings:
         return bool(settings['suppress_background'])
     if 'voice_gate' in settings:

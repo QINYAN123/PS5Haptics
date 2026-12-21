@@ -677,10 +677,19 @@ def test_native_short_tap_between_frames():
         pad.forward(report)
         assert pad.trigger_press_times == (None, None)
         report[6] = 200
-        send.side_effect = OSError()
-        pad.forward(report)
+        send.side_effect = OSError('断链')
+        try:
+            pad.forward(report)
+            raise AssertionError('发送失败必须通知上层')
+        except RuntimeError as exc:
+            assert 'VIIPERHost' in str(exc)
         assert pad.trigger_press_times == (None, None)
+        assert pad.error and not pad.ready.is_set()
+        # 失败连接已经终止，后续短按使用新连接。
         send.side_effect = None
+        pad = VirtualDualSense()
+        pad.sock = SimpleNamespace(sendall=send)
+        pad.gate['R'] = 170
         pad.forward(report)
         report[6] = 0
         pad.forward(report)

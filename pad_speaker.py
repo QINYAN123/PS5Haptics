@@ -12,6 +12,7 @@ enumerates devices once.
 """
 import collections
 import ctypes
+import itertools
 import pathlib
 import threading
 import time
@@ -144,6 +145,67 @@ class EndpointLoopback:
         self.capture = None; self.client = None
 
 
+_recording_ids = itertools.count()
+
+
+def _recording_path(folder, prefix, ext):
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    for index in _recording_ids:
+        path = folder / f'{prefix}-{stamp}-{index:04d}.{ext}'
+        if not path.exists():
+            return path
+
+
+class NativeRecording:
+    # TSV 和 WAV 共用一次录制状态，磁盘故障只报一次，等待用户重新开启。
+    def __init__(self, folder, log):
+        self.log = log
+        self.trace = self.clip = None
+        self.failed = False
+        self._error_lock = threading.Lock()
+        try:
+            folder.mkdir(exist_ok=True)
+            path = _recording_path(folder, 'native', 'tsv')
+            self.trace = open(path, 'x', encoding='utf8', buffering=1 << 16)
+            self.clip = SpeakerClip(folder)
+            self.trace.write(f'{int(time.time() * 1000)}\tinfo\tstart\tPS5Haptics native trace\n')
+            log(f'正在录制原生触感：{path.name}')
+        except OSError as exc:
+            self.fail(exc)
+
+    def fail(self, exc):
+        # 识别线程也可能报告磁盘故障，文件只由 Runner 线程关闭。
+        with self._error_lock:
+            if self.failed:
+                return
+            self.failed = True
+        self.log(f'调校数据录制失败，已停止本次录制：{exc}')
+
+    def write(self, line):
+        if not self.failed and self.trace is not None:
+            try:
+                self.trace.write(line)
+            except OSError as exc:
+                self.fail(exc)
+
+    def feed(self, data):
+        if not self.failed and self.clip is not None:
+            try:
+                self.clip.feed(data)
+            except (OSError, wave.Error) as exc:
+                self.fail(exc)
+
+    def close(self):
+        files = self.trace, self.clip
+        self.trace = self.clip = None
+        for f in files:
+            if f is not None:
+                try:
+                    f.close()
+                except (OSError, wave.Error) as exc:
+                    self.fail(exc)
+
+
 class SpeakerClip:
     """Keeps a short recording of what the game sends to the pad speaker (for judging sound problems)."""
     SECONDS = 60
@@ -161,7 +223,7 @@ class SpeakerClip:
             for f in old[:-2]:                               # keep the last three
                 try: f.unlink()
                 except OSError: pass
-            self.wav = wave.open(str(self.folder / time.strftime('padspk-%Y%m%d-%H%M%S.wav')), 'wb')
+            self.wav = wave.open(str(_recording_path(self.folder, 'padspk', 'wav')), 'wb')
             self.wav.setnchannels(1); self.wav.setsampwidth(2); self.wav.setframerate(48000)
         part = x[:self.left]
         self.wav.writeframes((np.clip(part, -1, 1) * 32767).astype(np.int16).tobytes())
@@ -172,7 +234,8 @@ class SpeakerClip:
     def close(self):
         self.left = 0
         if self.wav is not None:
-            self.wav.close(); self.wav = None
+            wav, self.wav = self.wav, None
+            wav.close()
 
 
 def game_on_pad(exe):
@@ -183,6 +246,22 @@ def game_on_pad(exe):
             if any(peak > 0.01 and e.lower() == exe for peak, _pid, e in playing(dev)):
                 return True
     return False
+
+
+_tap_lock = threading.Lock()
+_last_tap = None
+
+
+def start_tap(real_name, log):
+    # Also covers a new Runner starting while the previous WASAPI call drains.
+    global _last_tap
+    with _tap_lock:
+        if _last_tap is not None and _last_tap.is_alive():
+            return None
+        tap = PadSpeakerTap(real_name, log, threading.Event())
+        tap.start()
+        _last_tap = tap
+        return tap
 
 
 class PadSpeakerTap(threading.Thread):
@@ -241,9 +320,25 @@ class PadSpeakerTap(threading.Thread):
             out = out.copy(); out[:k] *= np.linspace(0.0, 1.0, k, dtype=np.float32)
         return out
 
+    def close(self):
+        self.stop_ev.set()
+        if self.is_alive():
+            self.join(0.5)
+
     def run(self):
-        try: comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
-        except OSError: pass
+        initialized = False
+        try:
+            comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+            initialized = True
+        except OSError:
+            pass
+        try:
+            self._capture()
+        finally:
+            if initialized:
+                comtypes.CoUninitialize()
+
+    def _capture(self):
         lb = None; check = 0.0; said = False; self._was_connected = False
         while not self.stop_ev.is_set():
             if lb is not None and self.source == self.real_name:

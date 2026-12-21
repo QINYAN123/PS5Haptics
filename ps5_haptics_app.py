@@ -16,7 +16,7 @@ import numpy as np
 import pyaudiowpatch as pa
 from scipy.signal import butter
 from ds_audio import HapticOut, RATE, pa_new, pa_end, pa_open, rescan, close_stream
-from ds_hid import DualSenseHID, PID_EDGE, find_path, effect_vibration, effect_off, effect_zones
+from ds_hid import DualSenseHID, PID_EDGE, RECONNECT_SECONDS, find_path, effect_vibration, effect_off, effect_zones
 import trigger_presets
 from selfcheck import TL_KEYS
 from haptic_dsp import FastSOS, HapticEngine, HOP, GRIP_PROFILES, TRIGGER_PROFILES, RawSpeaker, SPEAKER_MODES, SPEAKER_MODE_ALIAS, HAPTIC_STYLES
@@ -26,7 +26,7 @@ from pad_input import InputFilter, ButtonMap, KeyOutput, MacroRunner
 from ps_screenshot import PSScreenshot, mask_ps_button, DEFAULT_MODE as SHOT_DEFAULT_MODE
 from voice_gate import suppression_enabled
 from takeover import VirtualDS4, VirtualX360, Isolation, IsolationUnavailable, RumbleCoil, fuse, FUSION_ALIAS
-from xds import VirtualDualSense
+from xds import HostStartupCancelled, VirtualDualSense
 from event_fx import EventFX, load_config as load_event_fx
 from ww_vision import WWVision
 from ww_bike import BoostResistance, DIVE_EFFECT
@@ -38,7 +38,7 @@ NATIVE_SPK_BASE = 2.5
 DEFAULTS = {'grip_profile': '均衡', 'trigger_profile': '均衡冲击', 'grip_gain': 1.0, 'trigger_gain': 1.0,
             'skip_center': True, 'foreground_exe': '', 'source_hint': '',
             'mode': '原生透传', 'fusion': '叠加', 'trigger_mode': '自动', 'rumble_gain': 1.0, 'speaker_mode': '特殊事件', 'speaker_eq': '原味', 'speaker_volume': 0.8, 'speaker_gain': 1.5, 'haptic_style': '游戏', 'pbz_fx': True, 'ww_fx': True, 'ww_enabled': True,
-            'cinema_rumble': 1.0, 'cinema_kick': 1.0, 'cinema_trigger': 1.0, 'music_kick': 1.0, 'music_tick': 1.0, 'music_trigger': 1.0, 'record_native': True, 'event_fx': True,
+            'cinema_rumble': 1.0, 'cinema_kick': 1.0, 'cinema_trigger': 1.0, 'music_kick': 1.0, 'music_tick': 1.0, 'music_trigger': 1.0, 'record_native': False, 'event_fx': True,
             'trigger_press_gate': True, 'ps_screenshot': False, 'ps_screenshot_mode': SHOT_DEFAULT_MODE, 'pad_layout': '自动识别',
             **trigger_presets.scene_defaults(), 'user_games': [],
             'ww_vision': True, 'ww_skill_icons': False, 'ww_skill_shadow': False, 'ww_click_gate': True, 'ww_bike_swap': True, 'ww_bike_audio': True, 'game_profiles': True, 'capture': '自动', 'speaker_scene': True, 'pbz_log_dir': ''}
@@ -341,17 +341,81 @@ def capture_request(cfg, game_exes=()):
     return ('auto' if setting == '自动' else 'mix'), None
 
 
+class _VisionTrace:
+    def __init__(self, file, failed):
+        self.file, self.failed = file, failed
+
+    def write(self, line):
+        self._io('write', line)
+
+    def flush(self):
+        self._io('flush')
+
+    def close(self):
+        self._io('close')
+        self.file = None
+
+    def _io(self, op, *args):
+        if self.file is None:
+            return
+        try:
+            getattr(self.file, op)(*args)
+        except OSError as exc:
+            file, self.file = self.file, None
+            try: file.close()
+            except OSError: pass
+            self.failed(exc)
+
+
+class _MappedInput:
+    def __init__(self, bindings):
+        self.mapping = ButtonMap(bindings)
+        self.output = KeyOutput()
+        self.direct = set()
+        # stop_all may synchronously notify us while replacing a mapping.
+        self.lock = threading.RLock()
+        self.macros = MacroRunner(on_key_change=self._sync)
+
+    def _sync(self):
+        with self.lock:
+            self.output.sync(self.direct | self.macros.active_key_targets())
+
+    def process(self, report, pad_filter=None):
+        with self.lock:
+            bm = self.mapping
+            if bm.has_macros:
+                self.macros.update(bm.active_macro_triggers(report))
+            if bm.has_key_targets or bm.has_macros:
+                self.direct = bm.active_key_targets(report)
+                self._sync()
+            if pad_filter is not None:
+                return bm.apply(pad_filter.apply(report), extra_pad=self.macros.active_pad_buttons())
+
+    def replace(self, bindings):
+        new = ButtonMap(bindings)
+        with self.lock:
+            if new.bindings != self.mapping.bindings:
+                self.direct = set()
+                self.macros.stop_all()
+                self.output.release_all()
+                self.mapping = new
+
+
 class Runner:
     def __init__(self, cfg, log):
         self.base = cfg; self.profile = None   # base: the UI's settings; cfg: base + the foreground game's own settings
         self.timeline = collections.deque(maxlen=600)   # haptic sources, 10 per second, for the self-check report
-        self.cfg = cfg; self.log = log; self.stop_ev = threading.Event(); self.q = queue.Queue(maxsize=400)   # ~2 s of blocks: the lag control drains it, nothing is dropped
-        self.start_cfg = dict(cfg)          # what this run was started with (routing / source need a restart)
+        self.cfg = self.effective(''); self.log = log; self.stop_ev = threading.Event(); self.q = queue.Queue(maxsize=400)   # ~2 s of blocks: the lag control drains it, nothing is dropped
+        self.start_cfg = dict(self.cfg)
+        self.profile_key = None
+        self._prepared = False
+        self.pad_tap = self.recording = self.host = None
+        self._tap_pending = False
         self.caps = GameCaps()              # which games drive the pad speaker / triggers themselves
         self.pad_filter = None              # stick deadzones / gyro bias for the virtual pad
         self.live_ver = 0                   # bumped by the UI when settings change: applied within 0.5 s
         self.proc = None
-        self.capture = capture_request(cfg)
+        self.capture = capture_request(self.cfg)
         self.stats = {'level': 0.0, 'trigger': (0.0, 0.0), 'active': False, 'source': '', 'late': 0, 'rumble': (0.0, 0.0), 'vpad': None, 'takeover': False, 'native_trig': (False, False)}
 
     def profile_for(self, exe):
@@ -365,10 +429,68 @@ class Runner:
 
     def effective(self, exe):
         g = self.profile_for(exe)
-        if g is None:
-            return self.base
-        eff = dict(self.base); eff.update(g.get('settings') or {})
+        eff = dict(self.base)
+        scene = eff.get('scene', '游戏')
+        eff.update((eff.get('scenes') or {}).get(scene, {}))
+        if self.base.get('voice_gate') is False:
+            eff['voice_gate'] = False
+        if g:
+            eff.update(g.get('settings') or {})
         return eff
+
+    def _select_profile(self, exe):
+        game = self.profile_for(exe)
+        self.profile_key = exe if game else None
+        self.profile = game.get('name') if game else None
+        self.cfg = self.effective(exe)
+        self.stats['user_profile'] = self.profile
+
+    def _sync_native(self, real_out, spk_mode, native):
+        record = native and self.cfg.get('record_native', False)
+        if record and self.recording is None:
+            from pad_speaker import NativeRecording
+            self.recording = NativeRecording(ROOT / 'traces', self.log)
+        elif not record and self.recording is not None:
+            self.recording.close()
+            self.recording = None
+        if self.recording is not None and self.recording.failed:
+            self.recording.close()
+        recording = bool(self.recording and not self.recording.failed)
+        self.stats['record_native'] = recording
+        need_tap = native and (recording or spk_mode not in ('关闭', '全部游戏声'))
+        if need_tap and self.pad_tap is None:
+            from pad_speaker import start_tap
+            self.pad_tap = start_tap(real_out, self.log)
+        elif not need_tap and self.pad_tap is not None:
+            self.pad_tap.close()
+            self.pad_tap = None
+        self._tap_pending = need_tap and self.pad_tap is None
+        return self.recording if recording else None
+
+    def _vision_outputs(self, native, trace):
+        recording = trace is not None if native else self.cfg.get('record_native', False)
+        shadow = self.cfg.get('ww_skill_icons', False) and self.cfg.get('ww_skill_shadow', False)
+        shots = self.cfg.get('ww_shots', recording)
+        return recording or shadow, (ROOT / 'traces' / 'ww-shots' if shots else None)
+
+    def _open_vision(self, path, recording, **kwargs):
+        if path is not None:
+            def failed(exc):
+                if recording is not None:
+                    recording.fail(exc)
+                else:
+                    self.log(f'鸣潮识别记录已停止：{exc}')
+            try:
+                path.parent.mkdir(exist_ok=True)
+                vision = WWVision(trace_path=path, **kwargs)
+            except OSError as exc:
+                failed(exc)
+            else:
+                vision.trace = _VisionTrace(vision.trace, failed)
+                if vision.shadow is not None:
+                    vision.shadow.trace = vision.trace
+                return vision
+        return WWVision(trace_path=None, **kwargs)
 
     def user_exes(self):
         return [pathlib.Path(g.get('exe', '')).name.lower() for g in self.base.get('user_games') or [] if g.get('exe')]
@@ -459,10 +581,13 @@ class Runner:
             raise
 
     def _open_audio(self, hint_override=None, output_name=None, prefer_edge=None):
-        retries = 10  # Allow the Windows audio device tree to settle after USB enumeration.
+        retries = int(RECONNECT_SECONDS / 0.75)
+        deadline = time.monotonic() + RECONNECT_SECONDS
         for attempt in range(retries + 1):
             if self.stop_ev.is_set():
                 raise RuntimeError('已取消')
+            if self.host is not None:
+                self.host.check_health()
             p = stream = out = None
             stage = '系统音频环回'
             try:
@@ -473,12 +598,12 @@ class Runner:
                 else:
                     p, src, stream = self._open_loopback(hint_override)
                 stage = '手柄音频输出'
-                out = HapticOut(p, output_name, edge=True) if prefer_edge else HapticOut(p, output_name)
+                out = HapticOut(p, output_name, edge=True) if prefer_edge else HapticOut(p, output_name, prefer_edge=prefer_edge)
                 return p, src, stream, out
             except PermissionError:
                 raise
             except (LookupError, OSError) as exc:
-                if attempt == retries:
+                if attempt == retries or time.monotonic() >= deadline:
                     raise RuntimeError(f'打开{stage}失败：{exc}') from exc
                 self.log(f'{stage}暂不可用，正在重新枚举设备（{attempt + 1}/{retries}）：{exc}')
             finally:
@@ -487,33 +612,31 @@ class Runner:
                     pa_end(p)
             self.stop_ev.wait(0.75)
 
-    def run(self):
-        p = None; out = hid = stream = vpad = iso = None; error = None; vision = None; watcher = None; trace = None; volume = None
-        music_gate = None
-        voice_gate = None; pad_tap = None; g_out_pk = 0.0; spk_clip = None
+    def prepare(self):
+        if self._prepared:
+            return
         try:                                         # a game with its own settings already running: start with them (routing is fixed per run)
             import proc_loopback as plb
             here = foreground_exe()
             start_g = self.profile_for(here) or next((g for g in (self.profile_for(e) for e in self.user_exes()) if g and plb.find_pid(pathlib.Path(g['exe']).name)), None)
             if start_g is not None:
-                self.cfg = self.effective(pathlib.Path(start_g['exe']).name.lower()); self.profile = start_g.get('name')
+                self._select_profile(pathlib.Path(start_g['exe']).name.lower())
                 self.log(f'使用「{self.profile}」的专属设置')
         except Exception:
             pass
+        self.start_cfg = dict(self.cfg)
         self.capture = self._capture_request()
+        self._prepared = True
+
+    def run(self):
+        p = None; out = hid = stream = vpad = iso = None; error = None; vision = None; watcher = None; trace = None; volume = None
+        music_gate = voice_gate = fx = None
+        self.prepare()
         mode = self.cfg.get('mode')
         native = mode == '原生透传'                 # virtual DualSense: game's own triggers + haptics
         xbox = mode == 'Xbox'                       # virtual Xbox pad: games that only accept Xbox controllers
         takeover = mode == '接管' or native or xbox  # any mode that hides the real pad
-        button_map = ButtonMap(self.cfg.get('button_map'))
-        key_out = KeyOutput()
-        last_direct_keys = set()
-        def sync_keys(direct=None):
-            nonlocal last_direct_keys
-            if direct is not None:
-                last_direct_keys = set(direct)
-            key_out.sync(last_direct_keys | macro_runner.active_key_targets())
-        macro_runner = MacroRunner(on_key_change=lambda: sync_keys())
+        mapped = _MappedInput(self.cfg.get('button_map'))
         logical_report = bytes([1, 128, 128, 128, 128, 0, 0, 0, 8, 0])
         last_phys_report = logical_report
         fg = ''
@@ -550,11 +673,7 @@ class Runner:
                     ps_shot.observe(report, mode=self.cfg.get('ps_screenshot_mode', SHOT_DEFAULT_MODE), game=fg)
                 else:
                     ps_shot.reset()
-                bm = button_map
-                if bm.has_macros:
-                    macro_runner.update(bm.active_macro_triggers(report))
-                if bm.has_key_targets or bm.has_macros:
-                    sync_keys(bm.active_key_targets(report))
+                mapped.process(report)
 
             default_id = None; saved_default_id = None; saved_default_name = ''
             if native or not self.cfg.get('source_hint'):
@@ -576,12 +695,23 @@ class Runner:
                 except IsolationUnavailable as exc:
                     if not native:
                         raise
+                    iso.close()  # 超时也可能已隐藏，确认撤销成功后才能继续
+                    iso = None
                     self.log(str(exc) + ' 已切到普通模式，声音震动可用，游戏直接连接真手柄。')
                     native = takeover = False
                     mode = '普通'
+                    self.cfg['mode'] = mode
+            self.start_cfg = dict(self.cfg, mode=mode, voice_gate=suppression_enabled(self.cfg),
+                                  record_native=native and self.cfg.get('record_native', False))
+            self.stats['mode'] = mode
             if takeover:
                 vpad = VirtualDualSense(self.log) if native else VirtualX360() if xbox else VirtualDS4()
-                vpad.open()
+                if native:
+                    vpad.open(cancel=self.stop_ev)
+                    self.host = vpad
+                else:
+                    vpad.open()
+                hid.on_path_change = iso.rebind
                 self.pad_filter = InputFilter(self.cfg.get('stick_dz_l', 0.0), self.cfg.get('stick_dz_r', 0.0), self.cfg.get('gyro_bias') or (0, 0, 0))
                 def forward_input(report):
                     nonlocal logical_report, last_phys_report
@@ -591,12 +721,7 @@ class Runner:
                         report = mask_ps_button(report)
                     else:
                         ps_shot.reset()
-                    bm = button_map
-                    if bm.has_macros:
-                        macro_runner.update(bm.active_macro_triggers(report))
-                    if bm.has_key_targets or bm.has_macros:
-                        sync_keys(bm.active_key_targets(report))
-                    logical_report = bm.apply(self.pad_filter.apply(report), extra_pad=macro_runner.active_pad_buttons())
+                    logical_report = mapped.process(report, self.pad_filter)
                     current = vision
                     if current is not None:
                         current.notify_input(logical_report)
@@ -609,11 +734,6 @@ class Runner:
 
                 hid.start_reader(forward_input, self.log)
                 self.stats['takeover'] = True
-                if native:                         # the game's own pad-speaker sound lands on the virtual pad
-                    from pad_speaker import PadSpeakerTap, SpeakerClip
-                    pad_tap = PadSpeakerTap(real_out, self.log, self.stop_ev); pad_tap.start()
-                    if self.cfg.get('record_native'):
-                        spk_clip = SpeakerClip(ROOT / 'traces')
             if self.cfg.get('speaker_mode', '冲击声') != '关闭':
                 try: hid.enable_speaker(headset=self.cfg.get('speaker_output') == '耳机孔')          # undo a mute / headset routing left by a game
                 except Exception: pass
@@ -640,7 +760,7 @@ class Runner:
             spk = RawSpeaker() if spk_mode != '关闭' else None
             spk_mix = 0.0; spk_peak = 0.0; spk_assert = time.monotonic()
             fusion = self.cfg.get('fusion', '叠加'); rgain = self.cfg.get('rumble_gain', 1.0)
-            fx = None
+            fxcfg = None
             if self.cfg.get('pbz_fx', True) or self.cfg.get('ww_fx', True) or self.cfg.get('ww_vision', True):   # vision drives triggers through fx
                 fxcfg = load_event_fx(ROOT)
                 if not self.cfg.get('pbz_fx', True):
@@ -656,8 +776,8 @@ class Runner:
                         if found: fxcfg['log_dir'] = str(found)
                     except Exception:
                         pass
-                if fxcfg.get('enabled', True):
-                    fx = EventFX(fxcfg)          # PBZ mod log is optional (tail waits for it); 鸣潮 uses the screen
+                if not fxcfg.get('enabled', True):
+                    fxcfg = None
             base_rgain = rgain; duck = 0.5; prof = None; fg = ''
             boost = BoostResistance() if native else None
             bike_mode = 'other'
@@ -673,17 +793,12 @@ class Runner:
                 if bike_window != foreground_window():
                     return 'unknown'
                 context, _ = current.bike_state()
-                if context in ('boost', 'air') and (not self.cfg.get('ww_bike_swap', True) or button_map.uses_right_shoulder):
+                if context in ('boost', 'air') and (not self.cfg.get('ww_bike_swap', True) or mapped.mapping.uses_right_shoulder):
                     return 'bike'
                 return context
 
-            trace = None; trace_trig = None; trace_color = None
-            if native and self.cfg.get('record_native'):
-                (ROOT / 'traces').mkdir(exist_ok=True)
-                tpath = ROOT / 'traces' / time.strftime('native-%Y%m%d-%H%M%S.tsv')
-                trace = open(tpath, 'w', encoding='utf8', buffering=1 << 16)
-                trace.write(f'{int(time.time() * 1000)}\tinfo\tstart\tPS5Haptics native trace\n')
-                self.log(f'正在录制原生触感：{tpath.name}')
+            trace_trig = trace_color = None
+            trace = self._sync_native(real_out, spk_mode, native)
             msg = f'已启动：{self.stats["source"]} → {out.dev["name"]}'
             if native:
                 msg += '\n原生透传中：游戏看到的是虚拟 PS5 手柄，原生扳机和音圈触感由本程序转到真手柄。游戏如果已经开着，请重启游戏。'
@@ -706,7 +821,10 @@ class Runner:
             hid_reopens = getattr(hid, 'reopen_count', 0)
             last_spk_cfg = (spk_mode != '关闭', self.cfg.get('speaker_output') == '耳机孔')
 
-            suppress_background = suppression_enabled(self.base)
+            suppress_background = self.start_cfg['voice_gate']
+            self.stats['voice_gate'] = suppress_background
+            release_retry = 0.0
+            poll_log = False; fx_game = None
 
             def ours(i):                          # this side's own effect: a trigger-feel preset, else follow the sound
                 if static[i] is not None:
@@ -728,9 +846,18 @@ class Runner:
             trig_pressed = [False, False]; native_phys = [effect_off(), effect_off()]
             _z_hop32 = np.zeros(HOP, dtype=np.float32); _z_hop32.setflags(write=False)
             while not self.stop_ev.is_set():
+                if native:
+                    vpad.check_health()
+                if hid.read_error is not None:
+                    raise RuntimeError('PS5 手柄输入中断：' + str(hid.read_error))
+                if trace is not None and trace.failed:
+                    trace = self._sync_native(real_out, spk_mode, native)
+                if hasattr(out, 'check_callback'):
+                    out.check_callback()
                 capture_changed = was_locked != self.capture_locked
                 default_changed = False
                 if time.monotonic() - alive_check > 1.0:
+                    self.stats['proc_dropped'] = self.proc.dropped if self.proc else 0
                     alive_check = time.monotonic()
                     now_id, now_name = watcher.current_info() if watcher else (None, '')
                     if now_id and 'dualsense' in now_name.lower() and saved_default_id and now_id != saved_default_id:
@@ -758,8 +885,8 @@ class Runner:
                         self.log(str(exc) + ' 尝试恢复原来的声音设备。')
                         p, src, stream, out = self._open_audio(previous, real_out, prefer_edge=getattr(hid, 'is_edge', False))
                     real_out = out.dev['name']
-                    if pad_tap is not None:
-                        pad_tap.real_name = real_out
+                    if self.pad_tap is not None:
+                        self.pad_tap.real_name = real_out
                     ch = src['maxInputChannels']; rate = int(src['defaultSampleRate'])
                     self.stats['source'] = ep_source = f"{src['name']}  {ch}声道 {rate}Hz"
                     while not self.q.empty():
@@ -771,46 +898,48 @@ class Runner:
                     spk_assert = 0.0
                     self.log('音频设备已重新连接：' + self.stats['source'])
                     continue
-                if hid.read_error is not None:
-                    raise RuntimeError('PS5 手柄输入中断：' + str(hid.read_error))
                 # WASAPI loopback may stop delivering packets altogether during silence.
                 # Keep processing until the last audio-driven trigger has actually been released.
                 release_pending = (not trig_released and
                                    (self.cfg.get('trigger_mode') == '关闭' or
                                     (not native and self.cfg.get('trigger_mode') == '纯用游戏')))
+                if release_pending and time.monotonic() >= release_retry:
+                    trig_released = hid.set_triggers(effect_off(), effect_off(), force=True)
+                    release_retry = time.monotonic() + 0.1
+                    last_trig = (-1, -1); last_static = (None, None)
+                    native_phys = [effect_off(), effect_off()]
                 needs_idle_audio = (release_pending or getattr(hid, 'reopen_count', 0) != hid_reopens
                                     or self.capture_locked or takeover or spk is not None or vision is not None or max(last_trig) > 0
                                     or any(self.cfg.get(k) for k in CONTROL_HAPTICS.values())
                                     or (fx is not None and (fx.voices or any(fx.triggers()))))
                 use_ring = isinstance(getattr(out, '_use_ring', False), bool) and out._use_ring
+                gap = time.monotonic() - diag_prev  # 排除等包时间，空队列也推进基准
+                diag_loop = max(diag_loop, gap)
+                if gap > 1.0:
+                    lost = self.stats['late'] - late_mark
+                    self.stats['late'] = late_mark
+                    self.stats['stall_drops'] = self.stats.get('stall_drops', 0) + max(0, lost)
+                    self.log(f'处理暂停了 {gap:.1f} 秒（游戏启动 / 加载或音频设备切换时常见），这段积压的声音已跳过')
+                late_mark = self.stats['late']
                 try:
-                    blk = self.q.get(timeout=0.01 if needs_idle_audio or spk is not None else 0.2)
-                    tnow = time.monotonic()
-                    if tnow - diag_t > 30:              # audio health line in the log every 30 s
-                        pr = self.proc
-                        self.log(f'音频诊断：主循环最长停顿 {diag_loop * 1000:.0f} ms，游戏声音包最长间隔 '
-                                 f'{(pr.max_gap * 1000 if pr else 0):.0f} ms，重连 {pr.reattach if pr else 0} 次，'
-                                 f'积压清空 {self.stats.get("resync", 0)} 次，丢块 {self.stats["late"]}'
-                                 + (f'，游戏原生扬声器峰值 {self.stats.get("game_spk", 0)}（断续 {pad_tap.underruns if pad_tap else 0} 次）（{vpad.spk_frames} 帧有声）' if native and vpad is not None else '')
-                                 + (f'，转到真手柄峰值 {g_out_pk:.2f}（手动增益 {spk_gain:.1f}x）' if pad_tap is not None else '')
-                                 + (f'，缓冲 {out.buffered_s() * 1000:.0f} ms，输出溢出 {getattr(out, "overruns", 0)} 次' if use_ring else '')
-                                 + f'，输出欠载 {out.xruns} 次，扬声器限幅 {out.speaker_safety.limited_samples} 采样，异常采样 {out.speaker_safety.invalid_samples}')
-                        g_out_pk = 0.0
-                        self.stats['game_spk'] = 0
-                        diag_t = tnow; diag_loop = 0.0
-                        if pr: pr.max_gap = 0.0
-                    gap = tnow - diag_prev
-                    if gap > 1.0:
-                        # the whole loop was held up (game starting / loading, audio devices being set up):
-                        # the blocks that piled up meanwhile were skipped on purpose - not a playback problem
-                        lost = self.stats['late'] - late_mark
-                        self.stats['late'] = late_mark
-                        self.stats['stall_drops'] = self.stats.get('stall_drops', 0) + max(0, lost)
-                        self.log(f'处理暂停了 {gap:.1f} 秒（游戏启动 / 加载或音频设备切换时常见），这段积压的声音已跳过')
-                    late_mark = self.stats['late']
-                    diag_loop = max(diag_loop, gap); diag_prev = tnow
+                    blk = self.q.get(timeout=0.01 if needs_idle_audio else 0.2)
                 except queue.Empty:
                     blk = None
+                diag_prev = time.monotonic()
+                if diag_prev - diag_t > 30:
+                    pr = self.proc
+                    pad_tap = self.pad_tap
+                    self.log(f'音频诊断：主循环最长处理时间 {diag_loop * 1000:.0f} ms，游戏声音包最长到达间隔 '
+                             f'{(pr.max_gap * 1000 if pr else 0):.0f} ms，重连 {pr.reattach if pr else 0} 次，'
+                             f'积压清空 {self.stats.get("resync", 0)} 次，系统丢块 {self.stats["late"]}，进程丢块 {pr.dropped if pr else 0}'
+                             + (f'，游戏原生扬声器峰值 {self.stats.get("game_spk", 0)}（断续 {pad_tap.underruns if pad_tap else 0} 次）（{vpad.spk_frames} 帧有声）' if native else '')
+                             + f'，转到真手柄峰值 {out.output_peak:.2f}（手动增益 {spk_gain:.1f}x）'
+                             + (f'，缓冲 {out.buffered_s() * 1000:.0f} ms，输出溢出 {out.overruns} 次' if use_ring else '')
+                             + f'，输出欠载 {out.xruns} 次，扬声器限幅衰减采样 {out.speaker_safety.limited_samples}，异常采样 {out.speaker_safety.invalid_samples}')
+                    out.output_peak = 0.0
+                    self.stats['game_spk'] = 0
+                    diag_t = diag_prev; diag_loop = 0.0
+                    if pr: pr.max_gap = 0.0
                 audio_exe = ''
                 proc_key = self.proc.key if self.proc else None
                 route = self.capture, None if self._allow_system_mix() else proc_key
@@ -866,7 +995,7 @@ class Runner:
                     pad_hops = 3 if need_prime else 2
                     z = np.zeros(pad_hops * HOP, np.float32)
                     pend_l = np.concatenate([pend_l, z]); pend_r = np.concatenate([pend_r, z])
-                else:
+                elif time.monotonic() - fg_check <= 0.5:
                     continue
                 now = time.monotonic()
                 if (now - clock0) * RATE - produced > RATE:    # >1 s behind (stall): resync the clock
@@ -880,16 +1009,31 @@ class Runner:
                         pad_session_check = 0.0
                         native_phys = [effect_off(), effect_off()]
                     fg = new_fg
+                    # A change during application belongs to the next poll.
+                    live_version = self.live_ver
                     g_now = self.profile_for(fg)
                     g_name = g_now.get('name') if g_now else None
-                    if g_name != self.profile:                  # the person's own settings for the game in front
-                        self.profile = g_name; self.cfg = self.effective(fg); live_seen = -1
+                    profile_changed = (fg if g_now else None) != self.profile_key
+                    apply_settings = profile_changed or live_version != live_seen
+                    if apply_settings:
+                        self._select_profile(fg)
+                    if profile_changed:
                         self.log(f'使用「{g_name}」的专属设置' if g_name else '前台不是有专属设置的游戏，使用通用设置')
-                        if g_now and self.cfg.get('mode') != mode and g_name not in mode_warned:
-                            mode_warned.add(g_name)
+                        if g_now and self.cfg.get('mode') != mode and fg not in mode_warned:
+                            mode_warned.add(fg)
                             self.log(f'「{g_name}」的连接方式和当前不同：先打开游戏，再停止并重新启动本软件后生效。')
-                    elif self.live_ver != live_seen:
-                        self.cfg = self.effective(fg)
+                    self.cfg['mode'] = mode
+                    if fxcfg is not None:
+                        poll_log = (fg == PBZ_EXE and bool(fxcfg.get('rules'))
+                                    and self.cfg.get('pbz_fx', True) and self.cfg.get('event_fx', True))
+                        ww_active = (fg == WW_EXE and self.cfg.get('ww_enabled', True)
+                                     and (self.cfg.get('ww_fx', True) or self.cfg.get('ww_vision', True)))
+                        if fx is not None and (fg != fx_game or not (poll_log or ww_active)):
+                            fx.tail.close()
+                            fx = None
+                        if fx is None and (poll_log or ww_active):
+                            fx = EventFX(fxcfg)
+                        fx_game = fg
                     if self.cfg.get('volume_comp'):             # lowering the system volume should not weaken the haptics
                         if volume is None:
                             try:
@@ -900,21 +1044,19 @@ class Runner:
                         ep_gain = volume.gain() if volume is not None else 1.0
                     else:
                         ep_gain = 1.0
-                    if self.live_ver != live_seen:              # settings changed in the UI: apply what can change live
-                        live_seen = self.live_ver
-                        suppress_background = suppression_enabled(self.base)
+                    if apply_settings:
+                        suppress_background = suppression_enabled(self.cfg)
+                        self.stats['voice_gate'] = suppress_background
+                        if not suppress_background:
+                            self.stats['voice_closed'] = False
                         vol = self.cfg.get('speaker_volume', 0.6)
                         spk_gain = max(0.1, min(8.0, float(self.cfg.get('speaker_gain', 1.5))))
                         spk_mode = SPEAKER_MODE_ALIAS.get(self.cfg.get('speaker_mode', '全部游戏声'), self.cfg.get('speaker_mode', '全部游戏声'))
+                        trace = self._sync_native(real_out, spk_mode, native)
                         spk_eq = self.cfg.get('speaker_eq', '原味'); spk_assert = 0.0   # output path applies at once
                         if self.pad_filter is not None:
                             self.pad_filter.configure(self.cfg.get('stick_dz_l', 0.0), self.cfg.get('stick_dz_r', 0.0), self.cfg.get('gyro_bias') or (0, 0, 0))
-                        new_bm = ButtonMap(self.cfg.get('button_map'))
-                        if new_bm.bindings != button_map.bindings:
-                            macro_runner.stop_all()
-                            key_out.release_all()
-                            last_direct_keys = set()
-                            button_map = new_bm
+                        mapped.replace(self.cfg.get('button_map'))
                         if spk is None and spk_mode != '关闭':
                             spk = RawSpeaker()
                         elif spk_mode == '关闭':
@@ -925,13 +1067,18 @@ class Runner:
                         eng = HapticEngine(prof['grip_profile'] if tune and self.cfg['grip_profile'] != '细腻' else self.cfg['grip_profile'], self.cfg['trigger_profile'],
                                            self.cfg['grip_gain'], self.cfg['trigger_gain'], self.cfg.get('haptic_style', '游戏'), groove_gains(self.cfg))
                         request = self._capture_request()
-                        if request != self.capture:
+                        changed_request = request != self.capture
+                        if changed_request:
                             self.capture = request
                             if self.proc is not None:
                                 self.proc.request = request
                             pend_l = np.zeros(0, np.float32); pend_r = np.zeros(0, np.float32)
                             rs = Resampler()
+                        live_seen = live_version
+                        if changed_request:
                             continue
+                    elif self._tap_pending:
+                        trace = self._sync_native(real_out, spk_mode, native)
                     # 全部游戏声: the whole mix, even over a game's own pad-speaker sound.
                     # 特殊事件: a game that drives the pad speaker itself keeps it; 影之刃零 keeps its event tuning;
                     # games that don't use the pad speaker play the whole mix.
@@ -972,7 +1119,8 @@ class Runner:
                     skills = bool(self.cfg.get('ww_vision', True) and fx is not None)
                     observe_ww = skills or (native and self.cfg.get('scene', '游戏') == '游戏')
                     skill_icons = self.cfg.get('ww_skill_icons', False)
-                    new_vision_key = (hwnd, skills, skill_icons) if prof and prof.get('vision') and observe_ww else None
+                    record_vision, sd = self._vision_outputs(native, trace)
+                    new_vision_key = (hwnd, skills, skill_icons, record_vision, sd) if prof and prof.get('vision') and observe_ww else None
                     if new_vision_key != vision_key:
                         vision_key = new_vision_key
                         if native:
@@ -985,21 +1133,19 @@ class Runner:
                         if new_vision_key is not None:
                             tp = None
                             shadow = skill_icons and self.cfg.get('ww_skill_shadow', False)
-                            if self.cfg.get('record_native', True) or shadow:
-                                (ROOT / 'traces').mkdir(exist_ok=True)
+                            if record_vision:
                                 tp = ROOT / 'traces' / time.strftime('ww-%Y%m%d-%H%M%S.tsv')
                             cd = (ROOT / 'traces' / 'ww-crops') if self.cfg.get('ww_collect', False) else None
-                            sd = (ROOT / 'traces' / 'ww-shots') if self.cfg.get('ww_shots', True) else None
                             trigger_input = (lambda: vpad.trigger_input) if native else (lambda: (hid.l2 / 255, hid.r2 / 255))
                             hat_input = lambda: hid.dpad
                             held_input = lambda: hid.held
                             if takeover:
-                                hat_input = lambda: (logical_report[8] & 15) if button_map.bindings else hid.dpad
-                                held_input = lambda: ((logical_report[8] >> 4) | ((logical_report[9] & 3) << 4)) if button_map.bindings else hid.held
+                                hat_input = lambda: (logical_report[8] & 15) if mapped.mapping.bindings else hid.dpad
+                                held_input = lambda: ((logical_report[8] >> 4) | ((logical_report[9] & 3) << 4)) if mapped.mapping.bindings else hid.held
                                 if not native:
-                                    trigger_input = lambda: (logical_report[5] / 255, logical_report[6] / 255) if button_map.bindings else (hid.l2 / 255, hid.r2 / 255)
-                            vision = WWVision(trigger_input, dpad=hat_input,
-                                              buttons=held_input, trace_path=tp, mem=proc_mem_mb,
+                                    trigger_input = lambda: (logical_report[5] / 255, logical_report[6] / 255) if mapped.mapping.bindings else (hid.l2 / 255, hid.r2 / 255)
+                            vision = self._open_vision(tp, trace, inputs=trigger_input, dpad=hat_input,
+                                              buttons=held_input, mem=proc_mem_mb,
                                               crops_dir=cd, shots_dir=sd, fps=10, bike=True, skills=skills,
                                               skill_shadow=shadow, skill_icons=skill_icons,
                                               trigger_presses=(lambda: vpad.trigger_press_times) if native else None)
@@ -1057,12 +1203,13 @@ class Runner:
                             for side in ('L', 'R')
                         )
                     self.stats['ww'] = (st, vision.frames, str(vision.error) if vision.error else '')
-                if fx is not None:
+                if poll_log:
                     for name in fx.poll():
                         self.stats['fx_last'] = name
                 pure = FUSION_ALIAS.get(fusion, fusion) == '纯用游戏' and spk_mode == '特殊事件'
                 adapted = fg == PBZ_EXE and self.cfg.get('pbz_fx', True) and not pure
-                native_speaking = pad_tap is not None and (pad_tap.sounding(2.0) or (adapted and bool(pad_tap.last_sound)))
+                pad_tap = self.pad_tap
+                native_speaking = spk_mode == '特殊事件' and pad_tap is not None and (pad_tap.sounding(2.0) or (adapted and bool(pad_tap.last_sound)))
                 spk_eff = speaker_route(spk_mode, pure, adapted, native_speaking,
                                         not takeover and fg not in NOT_GAMES and game_speaker_active)
                 if spk_eff != last_spk_eff:
@@ -1084,6 +1231,7 @@ class Runner:
                     last_trig = (-1, -1)
                     last_static = (None, None)
                     trig_released = False
+                    release_retry = 0.0
                     native_phys = [effect_off(), effect_off()]
                 hid_reopens = cur_hid_reopens
                 if need_spk_assert:   # route on change, HID reconnect, or periodically in 普通 mode only
@@ -1137,7 +1285,7 @@ class Runner:
                         else:
                             rl = rr = _z_hop32
                         nl = nl * rgain + rl; nr = nr * rgain + rr
-                        if fx is not None and FUSION_ALIAS.get(fusion, fusion) != '纯用游戏':   # event tuning: grade / duck the native layer
+                        if fx is not None and fx.has_native_gain() and FUSION_ALIAS.get(fusion, fusion) != '纯用游戏':   # event tuning: grade / duck the native layer
                             g = fx.native_gain(HOP); nl = nl * g; nr = nr * g
                         nlevel = float(max(np.max(np.abs(nl)), np.max(np.abs(nr))))
                         tl_acc['nat'] = max(tl_acc['nat'], nlevel); tl_acc['mot'] = max(tl_acc['mot'], large, small)
@@ -1174,8 +1322,9 @@ class Runner:
                         if color and color != last_color and any(color):
                             try: hid.set_lightbar(*color); last_color = color
                             except Exception: pass
-                    if fx is not None:                               # event tuning: synthesized grip effects
-                        fl, fr = fx.render(HOP)
+                    rendered = fx.render_active(HOP) if fx is not None else None
+                    if rendered is not None:
+                        fl, fr = rendered
                         tl_acc['fx'] = max(tl_acc['fx'], float(np.max(np.abs(fl))), float(np.max(np.abs(fr))))
                         if FUSION_ALIAS.get(fusion, fusion) != '纯用游戏':
                             wl = np.clip(wl + fl, -1, 1).astype(np.float32); wr = np.clip(wr + fr, -1, 1).astype(np.float32)
@@ -1190,8 +1339,8 @@ class Runner:
                         wl = np.clip(wl + fl, -1, 1).astype(np.float32); wr = np.clip(wr + fr, -1, 1).astype(np.float32)
                     sp = se = None
                     gsp = pad_tap.pull(HOP) if pad_tap is not None else None     # game's own pad-speaker sound
-                    if gsp is not None and spk_clip is not None:
-                        spk_clip.feed(gsp)                             # raw, before volume/safety scaling
+                    if gsp is not None and trace is not None:
+                        trace.feed(gsp)                             # raw, before volume/safety scaling
                     if spk is not None:
                         need_spk = spk_eff in ('全部游戏声', '特殊事件') or spk_mix > 0.0
                         if need_spk:
@@ -1200,8 +1349,6 @@ class Runner:
                             sp = spk.render(None, vol, spk_gain)
                         elif spk_eff == '游戏原生':
                             sp = (gsp * vol * spk_gain * NATIVE_SPK_BASE).astype(np.float32) if gsp is not None else None
-                        if gsp is not None:
-                            g_out_pk = max(g_out_pk, float(np.max(np.abs(gsp))) * vol * spk_gain * NATIVE_SPK_BASE)
                         ev_on = fx is not None and fx.speaker_on() and spk_eff == '特殊事件'
                         if ev_on or spk_mix:                       # 特殊事件: native game audio directly with user manual gain
                             se = spk.render(None, vol, spk_gain)
@@ -1279,14 +1426,10 @@ class Runner:
                             and same_proc and self.caps.note(fg, 'trigger') and trig_mode == '自动'):
                         self.log(f'检测到 {fg} 自己在用自适应扳机，之后这款游戏不再叠加扳机震动')
                     last_game_trig = (game_l, game_r)
-                    game_l, game_r = button_map.trigger_effects(game_l, game_r)
+                    game_l, game_r = mapped.mapping.trigger_effects(game_l, game_r)
                 if trig_mode == '关闭':
                     if native and vpad is not None:
                         vpad.gate['L'] = vpad.gate['R'] = None
-                    if not trig_released:
-                        trig_released = hid.set_triggers(effect_off(), effect_off(), force=True)
-                        last_trig = (-1, -1); last_static = (None, None)
-                        native_phys = [effect_off(), effect_off()]
                     trig_active = [False, False]; trig_hold_until = [0.0, 0.0]; amp = None
                 elif native:
                     trig_released = False
@@ -1297,7 +1440,7 @@ class Runner:
                         hid.set_triggers(stab_l, stab_r)
                         last_trig = (-1, -1); amp = None
                     elif control_triggers is not None:
-                        hid.set_triggers(*button_map.trigger_effects(*control_triggers, off=effect_off()))
+                        hid.set_triggers(*mapped.mapping.trigger_effects(*control_triggers, off=effect_off()))
                         last_trig = (-1, -1); amp = None
                     elif bike_mode != 'other':
                         left = stab_l
@@ -1307,37 +1450,34 @@ class Runner:
                             # belongs to the pitch action now on the physical shoulder.
                             right_gain = self.cfg.get('trigger_gain', 1.0) * self.cfg.get('trigger_right_gain', 1.0)
                             right = effect_off() if side_off[1] else boost.effect(vpad.bike_input.boost_pressed, now, right_gain)
-                            if bike_mode == 'air' and 'L2' not in button_map.bindings and off(game_l):
+                            if bike_mode == 'air' and 'L2' not in mapped.mapping.bindings and off(game_l):
                                 gain = min(1.0, max(0.0, self.cfg.get('trigger_gain', 1.0) * self.cfg.get('trigger_left_gain', 1.0)))
                                 left = effect_off() if side_off[0] else (effect_zones(round(force * gain) for force in DIVE_EFFECT) if hid.l2 > 8 else effect_off())
                         hid.set_triggers(left, right)
                         last_trig = (-1, -1); amp = None
                     elif trig_mode == '自动' and (game_trig or self.caps.has(fg, 'trigger')):
                         # the game drives the triggers: pass its effects through untouched
-                        ov_l, ov_r = filter_ov(*button_map.trigger_effects(*fx.triggers())) if fx is not None else (None, None)
+                        ov_l, ov_r = filter_ov(*mapped.mapping.trigger_effects(*fx.triggers())) if fx is not None else (None, None)
                         hid.set_triggers(effect_off() if side_off[0] else (ov_l or stab_l),
                                          effect_off() if side_off[1] else (ov_r or stab_r))
                         last_trig = (-1, -1); amp = None
                     elif trig_mode == '叠加' and game_trig:
                         # a trigger runs one effect at a time: a side the game is using stays the game's, the other is ours
-                        ov_l, ov_r = filter_ov(*button_map.trigger_effects(*fx.triggers())) if fx is not None else (None, None)
+                        ov_l, ov_r = filter_ov(*mapped.mapping.trigger_effects(*fx.triggers())) if fx is not None else (None, None)
                         lf = effect_off() if side_off[0] else (ov_l or (stab_l if not off(game_l) else ours(0)))
                         rf = effect_off() if side_off[1] else (ov_r or (stab_r if not off(game_r) else ours(1)))
                         hid.set_triggers(lf, rf); last_trig = (-1, -1); amp = None
                 elif trig_mode == '纯用游戏':
                     # no game commands reach us here; in overlay mode the game writes to the pad itself, so stay off it
-                    if not trig_released:
-                        trig_released = hid.set_triggers(effect_off(), effect_off(), force=True)
-                        last_trig = (-1, -1); last_static = (None, None)
                     amp = None
                 elif control_triggers is not None:
-                    hid.set_triggers(*button_map.trigger_effects(*control_triggers, off=effect_off()))
+                    hid.set_triggers(*mapped.mapping.trigger_effects(*control_triggers, off=effect_off()))
                     trig_released = False
                     last_trig = (-1, -1); amp = None
                 else:
                     trig_released = False
                 if amp is not None and fx is not None:
-                    ov_l, ov_r = filter_ov(*button_map.trigger_effects(*fx.triggers()))
+                    ov_l, ov_r = filter_ov(*mapped.mapping.trigger_effects(*fx.triggers()))
                     if ov_l or ov_r:                                 # event trigger effect wins for its duration
                         lf = ov_l or ours(0)
                         rf = ov_r or ours(1)
@@ -1355,18 +1495,24 @@ class Runner:
                                   vpad=((vpad.frames['in'], vpad.frames[1] + vpad.frames[3]) if native else
                                         (vpad.updates, vpad.feedbacks)) if vpad else None,
                                   native_trig=(game_l is not None and game_l[0] not in (0, 5), game_r is not None and game_r[0] not in (0, 5)),
-                                  pressed_buttons=tuple(sorted(button_map.pressed_sources(last_phys_report))))
+                                  pressed_buttons=tuple(sorted(mapped.mapping.pressed_sources(last_phys_report))))
+        except HostStartupCancelled as exc:
+            self.log(str(exc))
         except Exception as exc:
-            error = str(exc); self.log('出错：' + error); (ROOT / 'last-error.txt').write_text(traceback.format_exc(), 'utf8')
+            error = str(exc)
+            self.log('出错：' + error)
+            try:
+                (ROOT / 'last-error.txt').write_text(traceback.format_exc(), 'utf8')
+            except OSError:
+                pass
         finally:
             self.stop_ev.set()  # the capture helpers also need to stop when a device fails
             close_stream(stream)
-            try:
-                if trace is not None: trace.close()
-            except Exception: pass
+            self.stats.update(active=False, takeover=False, vpad=None, record_native=False, voice_gate=False, voice_closed=False)
             if vision is not None:
-                vision.stop()
-            for o in (watcher, spk_clip, volume, hid, vpad, macro_runner, key_out):
+                try: vision.stop()
+                except Exception as exc: self.log('停止画面识别失败：' + str(exc))
+            for o in (hid, mapped.macros, mapped.output, vpad, self.pad_tap, self.recording, watcher, volume, fx.tail if fx else None):
                 try:
                     if o: o.close()
                 except Exception: pass
