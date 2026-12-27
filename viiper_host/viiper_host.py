@@ -89,8 +89,11 @@ class Host:
             raise RuntimeError('注册虚拟手柄反馈回调失败')
 
     def set_input(self, state):
-        buf = (C.c_uint8 * 33).from_buffer_copy(state[:33].ljust(33, b'\0'))
-        self.dll.SetDualSenseASBInputState(self.dev, buf, 33)
+        if len(state) != 33:
+            raise ValueError('ASB 输入必须为 33 字节')
+        buf = (C.c_uint8 * 33).from_buffer_copy(state)
+        if not self.dll.SetDualSenseASBInputState(self.dev, buf, 33):
+            raise RuntimeError('VIIPER 拒绝 ASB 输入状态')
 
     def close(self):
         try:

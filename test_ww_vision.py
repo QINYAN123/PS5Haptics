@@ -798,7 +798,119 @@ def test_rapid_casts_and_switch_settle():
     assert all(fx.triggers())
 
 
+def test_phase_one_capture_and_stop():
+    import threading
+    import time
+    from unittest.mock import Mock
+    from ps5_haptics_app import Runner, DEFAULTS
+    from ww_bike import MENU_SUPPRESSED
+    from ww_vision import BURST_S
+    from xds import VirtualDualSense
+
+    class Camera(FakeCam):
+        def __init__(self):
+            self.times = []
+            self.ready = threading.Event()
+            self.release = threading.Event()
+
+        def grab(self, **kwargs):
+            self.times.append(time.monotonic())
+            if len(self.times) == 3:
+                self.ready.set()
+                self.release.wait(2)
+            return np.zeros((8, 8, 4), np.uint8)
+
+    cam = Camera()
+    vision = WWVision(lambda: (0, 0), camera=cam, skills=False, bike=True, dpad=lambda: 6)
+    runner = Runner(dict(DEFAULTS), Mock())
+    runner.stats['ww'] = ('old', 11, '')
+    pad = VirtualDualSense()
+    pad.gate['R'] = 170
+    vision.start()
+    try:
+        assert cam.ready.wait(2)
+        assert vision.prev_hat == 6 and not vision._switch_pending()
+        assert min(np.diff(cam.times)) >= 0.032
+        start = time.monotonic()
+        thread = runner._retire_vision(vision, pad, None)
+        assert time.monotonic() - start < 0.05 and thread.is_alive()
+        assert 'ww' not in runner.stats and pad.gate['R'] is None
+    finally:
+        cam.release.set()
+        vision.stop()
+    assert not vision.thread.is_alive()
+
+    v = WWVision(lambda: (0, 0), camera=FakeCam(), bike=True, ocr=False)
+    v.notify_hat(6, 1)
+    assert v.switch_request is None
+    v.notify_hat(8, 1.1)
+    assert v._switch_pending(1.11) and not v._switch_pending(1.2 + BURST_S)
+    v.scanned_switch = v.switch_request
+    v.notify_hat(6, 2)
+    v.step(None, 2.5)
+    assert v.bike.state[0] != 'boost' and v.after_bike
+    assert v.bike_state()[0] == MENU_SUPPRESSED
+    v.notify_hat(8, 2.6)
+    assert not v._switch_pending(2.6)
+
+
+def test_short_left_keeps_bike_and_disconnect_resets():
+    import threading
+    import time
+    from ww_bike import MENU_SUPPRESSED
+
+    # 短按 hat==6 不误清已确认摩托态，也不递增 _menu_epoch。
+    v = WWVision(lambda: (0, 0), camera=FakeCam(), bike=True, ocr=False)
+    v._setup()
+    base = time.monotonic()
+    v.bike.state = ('boost', base + 10.0)
+    epoch0 = v._menu_epoch
+    v.notify_hat(6, base)
+    assert v._menu_epoch == epoch0
+    v.step(np.zeros((v.region.height, v.region.width, 4), np.uint8) + 20, base + 0.05)
+    assert v.bike.state[0] == 'boost'
+    assert v.bike_state()[0] == 'boost'
+    # 松开完成短按。
+    v.notify_hat(8, base + 0.1)
+    assert v._switch_pending(base + 0.11)
+    # 持续按住超过 HOLD_S 后进入轮盘静音、递增 _menu_epoch 并复位摩托。
+    v.notify_hat(6, base - 0.5)
+    v.step(None, base - 0.05)
+    assert v._menu_epoch > epoch0
+    assert v.bike.state[0] == 'other'
+    assert v.bike_state()[0] == MENU_SUPPRESSED
+    # 按住 hat==6 时断连复位，立刻解除静音。
+    v.reset_input_state()
+    assert v.input_hat == 8
+    assert v.left_since is None
+    assert not v._menu_open(base + 0.2)
+    assert v.bike_state()[0] != MENU_SUPPRESSED
+
+    # 卡住的旧视觉线程不会导致新线程永久阻塞。
+    stuck = threading.Event()
+
+    def hang():
+        stuck.wait(10.0)
+
+    old = threading.Thread(target=hang, daemon=True)
+    old.start()
+    v2 = WWVision(lambda: (0, 0), camera=FakeCam(), ocr=False)
+    t0 = time.monotonic()
+    v2.start(previous=old)
+    v2.thread.join(4.0)
+    elapsed = time.monotonic() - t0
+    stuck.set()
+    old.join(1.0)
+    assert not v2.thread.is_alive()
+    assert isinstance(v2.error, TimeoutError)
+    assert elapsed < 3.5
+
+
 if __name__ == '__main__':
+    test_phase_one_capture_and_stop()
+    print('ok test_phase_one_capture_and_stop')
+    test_short_left_keeps_bike_and_disconnect_resets()
+    print('ok test_short_left_keeps_bike_and_disconnect_resets')
     for f in (test_control_hud_and_fast_inputs, test_rapid_casts_and_switch_settle, test_gamepad_echo_reads_centered_countdown_at_two_resolutions, test_diagnostic_snapshots_own_pixels_and_bound_pending_writes, test_ocr_cache_requires_identical_network_input, test_gamepad_model_respects_cooldown_badges_and_model_fallback, test_black_capture_releases_cached_gamepad_state, test_capture_stop_during_grab, test_native_short_tap_between_frames, test_hiding_hud_during_press_cannot_cast, test_dismount_recovers_without_ocr, test_sdr, test_hdr_like, test_rules_and_state_triggers, test_forte_release_and_speaker, test_click_gate, test_ocr_states, test_lit_icon, test_short_conditional_liberation, test_switch_burst, test_short_switch_tap_wakes_capture, test_switch_arms_both_until_new_icons_confirm):
         f(); print('ok', f.__name__)
     test_hold_arms_only_liberation_and_rescans_on_release_or_attack()

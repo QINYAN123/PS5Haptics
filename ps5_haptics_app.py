@@ -27,10 +27,11 @@ from ps_screenshot import PSScreenshot, mask_ps_button, DEFAULT_MODE as SHOT_DEF
 from voice_gate import suppression_enabled
 from takeover import VirtualDS4, VirtualX360, Isolation, IsolationUnavailable, RumbleCoil, fuse, FUSION_ALIAS
 from xds import HostStartupCancelled, VirtualDualSense
-from event_fx import EventFX, load_config as load_event_fx
+from event_fx import EventFX, LightHint, load_config as load_event_fx
 from ww_vision import WWVision
+from ww_scene import Scene
 from ww_bike import BoostResistance, DIVE_EFFECT
-from ww_rules import STATE_TRIGGERS
+from ww_rules import STATE_TRIGGERS, HINT_RULES, hint_enabled
 
 ROOT = pathlib.Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else pathlib.Path(__file__).resolve().parent
 CONFIG = ROOT / 'config.json'
@@ -41,6 +42,11 @@ DEFAULTS = {'grip_profile': '均衡', 'trigger_profile': '均衡冲击', 'grip_g
             'cinema_rumble': 1.0, 'cinema_kick': 1.0, 'cinema_trigger': 1.0, 'music_kick': 1.0, 'music_tick': 1.0, 'music_trigger': 1.0, 'record_native': False, 'event_fx': True,
             'trigger_press_gate': True, 'ps_screenshot': False, 'ps_screenshot_mode': SHOT_DEFAULT_MODE, 'pad_layout': '自动识别',
             **trigger_presets.scene_defaults(), 'user_games': [],
+            'speaker_suppress_music': False, 'input_edge_trace': False, 'ww_window_guard': True,
+            'ww_menu_guard': True, 'ww_renodx_auto': True, 'ww_hdr_drop_recovery': True,
+            'ww_capture_backend': 'auto', 'ww_hdr_mode': 'auto', 'ww_hdr_ui_nits': 0,
+            'ww_concerto_fx': False, 'ww_combat_detection': False, 'ww_boss_fx': False,
+            'ww_freeze_compensation': False, 'ww_lightbar_hint': False,
             'ww_vision': True, 'ww_skill_icons': False, 'ww_skill_shadow': False, 'ww_click_gate': True, 'ww_bike_swap': True, 'ww_bike_audio': True, 'game_profiles': True, 'capture': '自动', 'speaker_scene': True, 'pbz_log_dir': ''}
 
 
@@ -473,6 +479,22 @@ class Runner:
         shots = self.cfg.get('ww_shots', recording)
         return recording or shadow, (ROOT / 'traces' / 'ww-shots' if shots else None)
 
+    def _retire_vision(self, vision, vpad, fx):
+        """立即撤销视觉输出，已按下扳机的策略由输入线程保持至中立。"""
+        self.stats.pop('ww', None)
+        self.stats.pop('ww_bike_error', None)
+        self.stats['ww_bike'] = 'other'
+        if vpad is not None:
+            vpad.gate = {'L': None, 'R': None}
+            vpad.bike_context = None
+        if fx is not None:
+            fx.set_state_trigger('L', None)
+            fx.set_state_trigger('R', None)
+        if vision is not None:
+            vision.reset_input_state()
+            return vision.request_stop()
+        return None
+
     def _open_vision(self, path, recording, **kwargs):
         if path is not None:
             def failed(exc):
@@ -508,6 +530,7 @@ class Runner:
         if not hwnd:
             return None
         pid, exe = foreground_process(hwnd)
+        exe = (exe or '').lower()
         if pid and exe not in NOT_GAMES and pid != os.getpid():
             from ui_scifi import other_fullscreen
             if exe in known or other_fullscreen(hwnd=hwnd):
@@ -630,8 +653,13 @@ class Runner:
 
     def run(self):
         p = None; out = hid = stream = vpad = iso = None; error = None; vision = None; watcher = None; trace = None; volume = None
-        music_gate = voice_gate = fx = None
+        music_gate = voice_gate = fx = retiring = None
+        light = LightHint()
+        from pad_speaker import SpeakerMusicGain
+        speaker_music = SpeakerMusicGain()
         self.prepare()
+        self.stats.pop('input_trace', None)
+        self.stats.pop('asb_version', None)
         mode = self.cfg.get('mode')
         native = mode == '原生透传'                 # virtual DualSense: game's own triggers + haptics
         xbox = mode == 'Xbox'                       # virtual Xbox pad: games that only accept Xbox controllers
@@ -705,11 +733,16 @@ class Runner:
                                   record_native=native and self.cfg.get('record_native', False))
             self.stats['mode'] = mode
             if takeover:
-                vpad = VirtualDualSense(self.log) if native else VirtualX360() if xbox else VirtualDS4()
+                trace_inputs = native and self.cfg.get('input_edge_trace', False)
                 if native:
+                    vpad = VirtualDualSense(self.log, input_edge_trace=trace_inputs)
                     vpad.open(cancel=self.stop_ev)
                     self.host = vpad
+                    self.stats['asb_version'] = vpad.asb_version
+                    if trace_inputs:
+                        self.stats['input_trace'] = vpad.trace
                 else:
+                    vpad = VirtualX360() if xbox else VirtualDS4()
                     vpad.open()
                 hid.on_path_change = iso.rebind
                 self.pad_filter = InputFilter(self.cfg.get('stick_dz_l', 0.0), self.cfg.get('stick_dz_r', 0.0), self.cfg.get('gyro_bias') or (0, 0, 0))
@@ -726,7 +759,10 @@ class Runner:
                     if current is not None:
                         current.notify_input(logical_report)
                     before = vpad.trigger_press_times if native and current is not None else None
-                    vpad.forward(logical_report)
+                    if trace_inputs:
+                        vpad.forward(logical_report, raw_report=last_phys_report)
+                    else:
+                        vpad.forward(logical_report)
                     if before is not None and before is not vpad.trigger_press_times:
                         for side, old, stamp in zip(('L', 'R'), before, vpad.trigger_press_times):
                             if stamp != old:
@@ -761,8 +797,11 @@ class Runner:
             spk_mix = 0.0; spk_peak = 0.0; spk_assert = time.monotonic()
             fusion = self.cfg.get('fusion', '叠加'); rgain = self.cfg.get('rumble_gain', 1.0)
             fxcfg = None
-            if self.cfg.get('pbz_fx', True) or self.cfg.get('ww_fx', True) or self.cfg.get('ww_vision', True):   # vision drives triggers through fx
+            hints = any(hint_enabled(self.cfg, k) for k in HINT_RULES)
+            if hints or self.cfg.get('pbz_fx', True) or self.cfg.get('ww_fx', True) or self.cfg.get('ww_vision', True):   # vision drives triggers through fx
                 fxcfg = load_event_fx(ROOT)
+                for key in ('ww_concerto_fx', 'ww_combat_detection', 'ww_boss_fx'):
+                    fxcfg[key] = self.cfg.get(key, False)
                 if not self.cfg.get('pbz_fx', True):
                     fxcfg['rules'] = []                               # 影之刃零 module off
                 if not self.cfg.get('ww_fx', True):
@@ -1027,7 +1066,7 @@ class Runner:
                         poll_log = (fg == PBZ_EXE and bool(fxcfg.get('rules'))
                                     and self.cfg.get('pbz_fx', True) and self.cfg.get('event_fx', True))
                         ww_active = (fg == WW_EXE and self.cfg.get('ww_enabled', True)
-                                     and (self.cfg.get('ww_fx', True) or self.cfg.get('ww_vision', True)))
+                                     and (hints or self.cfg.get('ww_fx', True) or self.cfg.get('ww_vision', True)))
                         if fx is not None and (fg != fx_game or not (poll_log or ww_active)):
                             fx.tail.close()
                             fx = None
@@ -1117,19 +1156,15 @@ class Runner:
                                            self.cfg.get('haptic_style', '游戏'), groove_gains(self.cfg))
                         self.stats['profile'] = prof['name'] if prof else ''
                     skills = bool(self.cfg.get('ww_vision', True) and fx is not None)
-                    observe_ww = skills or (native and self.cfg.get('scene', '游戏') == '游戏')
+                    observe_ww = skills or hints or self.cfg.get('ww_combat_detection') or (native and self.cfg.get('scene', '游戏') == '游戏')
                     skill_icons = self.cfg.get('ww_skill_icons', False)
                     record_vision, sd = self._vision_outputs(native, trace)
-                    new_vision_key = (hwnd, skills, skill_icons, record_vision, sd) if prof and prof.get('vision') and observe_ww else None
+                    menu_guard = self.cfg.get('ww_menu_guard', True)
+                    new_vision_key = (hwnd, skills, skill_icons, record_vision, sd, menu_guard) if prof and prof.get('vision') and observe_ww else None
                     if new_vision_key != vision_key:
                         vision_key = new_vision_key
-                        if native:
-                            vpad.gate['L'] = vpad.gate['R'] = None
-                        if fx is not None:
-                            fx.set_state_trigger('L', None); fx.set_state_trigger('R', None)
                         previous, vision = vision, None
-                        if previous is not None:
-                            previous.stop()
+                        retiring = self._retire_vision(previous, vpad if native else None, fx) or retiring
                         if new_vision_key is not None:
                             tp = None
                             shadow = skill_icons and self.cfg.get('ww_skill_shadow', False)
@@ -1144,15 +1179,32 @@ class Runner:
                                 held_input = lambda: ((logical_report[8] >> 4) | ((logical_report[9] & 3) << 4)) if mapped.mapping.bindings else hid.held
                                 if not native:
                                     trigger_input = lambda: (logical_report[5] / 255, logical_report[6] / 255) if mapped.mapping.bindings else (hid.l2 / 255, hid.r2 / 255)
-                            vision = self._open_vision(tp, trace, inputs=trigger_input, dpad=hat_input,
-                                              buttons=held_input, mem=proc_mem_mb,
-                                              crops_dir=cd, shots_dir=sd, fps=10, bike=True, skills=skills,
-                                              skill_shadow=shadow, skill_icons=skill_icons,
-                                              trigger_presses=(lambda: vpad.trigger_press_times) if native else None)
-                            bike_window = hwnd
-                            if native:
-                                vpad.bike_context = bike_context
-                            vision.start()
+                            try:
+                                vision = self._open_vision(tp, trace, inputs=trigger_input, dpad=hat_input,
+                                                  cfg=self.cfg, hwnd=hwnd,
+                                                  buttons=held_input, mem=proc_mem_mb,
+                                                  crops_dir=cd, shots_dir=sd, fps=10, bike=True, skills=skills,
+                                                  skill_shadow=shadow, skill_icons=skill_icons, menu_guard=menu_guard,
+                                                  trigger_presses=(lambda: vpad.trigger_press_times) if native else None)
+                                bike_window = hwnd
+                                if native:
+                                    vpad.bike_context = bike_context
+                                if vision.bike is not None and vision.bike.error:
+                                    self.stats['ww_bike_error'] = vision.bike.error
+                                    self.log(vision.bike.error)
+                                vision.start(previous=retiring)
+                                retiring = None
+                            except Exception as exc:
+                                if vision is not None:
+                                    vision.request_stop()
+                                    if vision.thread is None or not vision.thread.is_alive():
+                                        vision._close_outputs()
+                                vision = None
+                                if native:
+                                    vpad.bike_context = None
+                                reason = type(exc).__name__
+                                self.stats['ww'] = ({}, 0, reason, dict(bound=False, degraded_reason=reason))
+                                self.log('画面识别不可用：' + reason)
                 press = hid.poll_input(observe_input if not takeover else None)
                 self.stats['battery'] = hid.battery
                 new_bike_mode = bike_context() if vision is not None else 'other'
@@ -1182,12 +1234,49 @@ class Runner:
                             boost.reset()
 
                 control_triggers = None
-                if vision is not None and fx is not None:
-                    for ev in vision.poll():
-                        if bike_mode == 'other' and not vision.after_bike:
-                            name = fx.feed(*ev)
-                            if name: self.stats['fx_last'] = name
+                if vision is not None and vision.thread is not None and not vision.thread.is_alive():
+                    if vision.error:
+                        self.log('画面识别停止：' + str(vision.error))
+                    retiring = self._retire_vision(vision, vpad if native else None, fx)
+                    vision = None
+                allow_hints = (vision is not None and bike_mode == 'other' and not vision.after_bike
+                               and vision.scene in (Scene.EXPLORE, Scene.COMBAT)
+                               and not vision.blank_frame and FUSION_ALIAS.get(fusion, fusion) != '纯用游戏')
+                if vision is not None:
                     st = vision.states() if bike_mode == 'other' else dict.fromkeys(vision.final)
+                    self.stats['ww'] = (st, vision.frames, str(vision.error) if vision.error else '', vision.status)
+                if vision is not None and fx is not None:
+                    if vision.blank_frame or vision.scene in (Scene.INACTIVE, Scene.MENU_SUPPRESSED):
+                        fx.clear_vision()
+                    elif not allow_hints:
+                        fx.cancel_hints()
+                    for ev in vision.poll():
+                        if bike_mode != 'other' or vision.after_bike or vision.blank_frame:
+                            continue
+                        if ev[1] in HINT_RULES and not allow_hints:
+                            continue
+                        name = fx.feed(*ev)
+                        if name:
+                            self.stats['fx_last'] = name
+                            if name in HINT_RULES and self.cfg.get('ww_lightbar_hint'):
+                                light.begin(name, now, last_color, light.game_until(vpad))
+                if light.restore is not None:
+                    hint_on = bool(allow_hints and self.cfg.get('ww_lightbar_hint'))
+                    native_until = light.game_until(vpad)
+                    hint = light.resolve(now, hint_on, native_until, getattr(vpad, 'color', None), commit=False)
+                    restoring = not (hint_on and now < light.until and now >= native_until)
+                    if hint is not None:
+                        if hint != last_color:
+                            try:
+                                hid.set_lightbar(*hint)
+                                last_color = hint
+                                if restoring:
+                                    light.clear_restore()
+                            except Exception:
+                                pass
+                        elif restoring:
+                            light.clear_restore()
+                if vision is not None and vision.skills and fx is not None:
                     trig_off_mode = self.cfg.get('trigger_mode', '自动') == '关闭'
                     for side, (skill, eff, gate) in STATE_TRIGGERS.items():
                         side_disabled = trig_off_mode or self.cfg.get(trigger_presets.preset_key(side)) == trigger_presets.OFF
@@ -1202,7 +1291,6 @@ class Runner:
                             else effect_off()
                             for side in ('L', 'R')
                         )
-                    self.stats['ww'] = (st, vision.frames, str(vision.error) if vision.error else '')
                 if poll_log:
                     for name in fx.poll():
                         self.stats['fx_last'] = name
@@ -1216,6 +1304,8 @@ class Runner:
                     last_spk_eff = spk_eff
                     spk_fade_in = True
                 self.stats['spk_eff'] = spk_eff
+                if spk is None or spk_eff == '游戏原生':
+                    speaker_music.gain = 1.0
                 large = small = 0.0; gpk_l = gpk_r = 0.0; spk_peak = 0.0
                 spk_cfg_now = (spk is not None, self.cfg.get('speaker_output') == '耳机孔')
                 cur_hid_reopens = getattr(hid, 'reopen_count', 0)
@@ -1233,6 +1323,8 @@ class Runner:
                     trig_released = False
                     release_retry = 0.0
                     native_phys = [effect_off(), effect_off()]
+                    if vision is not None:
+                        vision.reset_input_state()
                 hid_reopens = cur_hid_reopens
                 if need_spk_assert:   # route on change, HID reconnect, or periodically in 普通 mode only
                     spk_assert = time.monotonic()
@@ -1258,13 +1350,21 @@ class Runner:
                                 self.log('人声识别不可用：' + str(exc))
                         if voice_gate:
                             vg = voice_gate.gain(bl, br)
+                    else:
+                        voice_gate = None
+                    suppress_speaker = bool(spk is not None and spk_eff != '游戏原生'
+                                            and self.cfg.get('speaker_suppress_music', False))
+                    music_level = 1.0
+                    if suppress_background or suppress_speaker:
                         if music_gate is None:
                             from voice_gate import GameSoundGate
                             music_gate = GameSoundGate()
                         recent_action = 0 <= now - hid.buttons.last_action < 0.22
-                        vg = min(vg, music_gate.gain(bl, br, recent_action))
+                        music_level = music_gate.gain(bl, br, recent_action)
+                        if suppress_background:
+                            vg = min(vg, music_level)
                     else:
-                        music_gate = voice_gate = None
+                        music_gate = None
                     self.stats['voice_closed'] = vg < 0.15
                     if vg < 0.999:
                         wl = wl * vg; wr = wr * vg; trig = (trig[0] * vg, trig[1] * vg)
@@ -1305,7 +1405,7 @@ class Runner:
                                 trace_color = color; trace.write(f'{ms}\tlight\t{color}\n')
                         wl, wr = fuse(wl, wr, nl, nr, nlevel, fusion, duck)
                         large = max(large, nlevel)
-                        if color and color != last_color and any(color):
+                        if color and color != last_color and any(color) and light.restore is None:
                             try: hid.set_lightbar(*color); last_color = color
                             except Exception: pass
                     elif takeover:
@@ -1319,7 +1419,7 @@ class Runner:
                         else:
                             rl = rr = _z_hop32
                         wl, wr = fuse(wl, wr, rl, rr, max(large, small), fusion, duck)
-                        if color and color != last_color and any(color):
+                        if color and color != last_color and any(color) and light.restore is None:
                             try: hid.set_lightbar(*color); last_color = color
                             except Exception: pass
                     rendered = fx.render_active(HOP) if fx is not None else None
@@ -1360,7 +1460,11 @@ class Runner:
                             ramp = np.linspace(old, spk_mix, HOP, dtype=np.float32)
                             base = sp if sp is not None else np.zeros(HOP, np.float32)
                             sp = (base * (1 - ramp) + se * ramp).astype(np.float32)
+                    if spk is None or spk_eff == '游戏原生':
+                        speaker_music.gain = 1.0
                     if sp is not None:
+                        if spk_eff != '游戏原生' and (suppress_speaker or speaker_music.gain != 1.0):
+                            sp = speaker_music.apply(sp, music_level if suppress_speaker else 1.0)
                         if spk_fade_in:
                             k_fade = min(144, len(sp))
                             if k_fade:
@@ -1507,11 +1611,24 @@ class Runner:
                 pass
         finally:
             self.stop_ev.set()  # the capture helpers also need to stop when a device fails
+            if light.restore is not None:
+                try:
+                    restore_color = light.resolve(time.monotonic(), False,
+                                                  light.game_until(vpad), getattr(vpad, 'color', None),
+                                                  commit=False)
+                    if restore_color is not None:
+                        hid.set_lightbar(*restore_color)
+                    light.clear_restore()
+                except Exception:
+                    pass
             close_stream(stream)
             self.stats.update(active=False, takeover=False, vpad=None, record_native=False, voice_gate=False, voice_closed=False)
-            if vision is not None:
-                try: vision.stop()
-                except Exception as exc: self.log('停止画面识别失败：' + str(exc))
+            try:
+                worker = self._retire_vision(vision, vpad if native else None, fx) or retiring
+                if worker is not None:
+                    worker.join(1.0)
+            except Exception as exc:
+                self.log('停止画面识别失败：' + str(exc))
             for o in (hid, mapped.macros, mapped.output, vpad, self.pad_tap, self.recording, watcher, volume, fx.tail if fx else None):
                 try:
                     if o: o.close()
@@ -1592,16 +1709,14 @@ def selftest():
         for lb in p.get_loopback_device_info_generator():
             lines.append(f"loopback {lb['index']} {lb['name']} ch={lb['maxInputChannels']} rate={lb['defaultSampleRate']}")
         pa_end(p)
-        try:                                       # screen reader for 鸣潮 (capture only, no game needed)
-            v = WWVision(lambda: (0.0, 0.0)); v._setup()
-            fr = None
-            for _ in range(20):
-                fr = v.cam.grab(region=v.region, new_frame_only=False)
-                if fr is not None: break
-                time.sleep(0.05)
-            lines.append(f'ww_vision screen {v.cam.width}x{v.cam.height} region {v.region} '
-                         f'grab {"ok " + str(fr.shape) if fr is not None else "none"} '
-                         f'ocr {"ok" if v.ocr else repr(v.error)}')
+        try:
+            v = WWVision(lambda: (0.0, 0.0), cfg=DEFAULTS)
+            try:
+                v._tick(time.monotonic())
+                v._publish()
+                lines.append(f'ww_vision {v.status}')
+            finally:
+                v.capture.close()
             if v.ocr:
                 import numpy as _np
                 from PIL import Image, ImageDraw, ImageFont

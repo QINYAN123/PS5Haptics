@@ -23,7 +23,7 @@ DEFAULT_LOG_DIR = r'C:\Program Files (x86)\Steam\steamapps\common\PBZ\platform\s
 # voice: freq Hz, amp 0..1, dur ms, attack ms, decay ms (exp time constant, 0 = flat),
 #        delay ms, pan [L, R] or pan_from/pan_to (sweep), amp_to (linear ramp)
 from pbz_rules import RULES as DEFAULT_RULES   # Phantom Blade Zero rules, designed in pbz_rules.py
-from ww_rules import RULES as WW_RULES         # Wuthering Waves rules (screen-read skill states)
+from ww_rules import HINT_RULES, hint_enabled, RULES as WW_RULES         # Wuthering Waves rules (screen-read skill states)
 DEFAULT_CONFIG = {"enabled": True, "strength": 1.0, "log_dir": DEFAULT_LOG_DIR, "rules": DEFAULT_RULES}
 
 
@@ -98,6 +98,44 @@ def rule_matches(rule, kind, fn, detail):
     return True
 
 
+class LightHint:
+    """One bounded hint. New game LED reports always take precedence."""
+    COLORS = {'concerto_ready': (32, 145, 119), 'boss_enter': (144, 56, 32)}
+
+    def __init__(self):
+        self.until = 0.
+        self.restore = None
+
+    @staticmethod
+    def game_until(pad):
+        # A DS4 bridge reports colour without a timestamp. Leave its LED alone.
+        if hasattr(pad, 'native_light_until'):
+            return pad.native_light_until
+        return float('inf') if getattr(pad, 'color', None) is not None else 0.
+
+    def begin(self, event, now, previous, native_until=0.):
+        if event not in self.COLORS or now < native_until:
+            return
+        if self.restore is None:
+            if previous is None:
+                return
+            self.restore = previous
+        self.until, self.color = now + .16, self.COLORS[event]
+
+    def resolve(self, now, enabled, native_until=0., native_color=None, commit=True):
+        if self.restore is None:
+            return None
+        if enabled and now < self.until and now >= native_until:
+            return self.color
+        color = native_color if now < native_until and native_color is not None else self.restore
+        if commit:
+            self.restore = None
+        return color
+
+    def clear_restore(self):
+        self.restore = None
+
+
 class EventFX:
     def __init__(self, cfg, log_dir=None):
         self.cfg = cfg; self.strength = float(cfg.get('strength', 1.0))
@@ -115,13 +153,18 @@ class EventFX:
         self.regrab = None                         # (until, max_until, start): closed, but a voice line may resume
         self.last_len = None                       # length of the last followed moment, seconds (shown in the UI)
         self.rules = list(cfg.get('rules', [])) + list(cfg.get('ww_rules', WW_RULES))
+        self.rules += [r for name, r in HINT_RULES.items() if hint_enabled(cfg, name)]
         self.groups = {}                       # group -> (priority, start_sample, until_sample)
         self.last_fire = {}; self.recent = collections.deque(maxlen=6); self.count = 0
         self.last_event = 0.0                  # monotonic time of the last game event of any kind (stuck-vibration guard)
 
     # ---------------------------------------------------------------- events
     def feed(self, kind, fn, detail):
-        self.last_event = time.monotonic()
+        if kind == 'ww' and fn in HINT_RULES:
+            if not hint_enabled(self.cfg, fn):
+                return None
+        else:
+            self.last_event = time.monotonic()
         for i, rule in enumerate(self.rules):
             if not rule_matches(rule, kind, fn, detail):
                 continue
@@ -148,6 +191,20 @@ class EventFX:
             self.fire(rule)
             return key
         return None
+
+    def clear_vision(self):
+        """Discard transient output on the Wuthering Waves engine only."""
+        self.voices.clear()
+        self.groups.clear()
+        self.native.clear()
+        self.native_now = 1.
+        self.trig.update(L=(None, 0), R=(None, 0))
+        self.state_trig.update(L=None, R=None)
+
+    def cancel_hints(self):
+        if 'ww_hint' in self.groups:
+            self.groups.pop('ww_hint')
+            self.voices = [voice for voice in self.voices if voice[2] != 'ww_hint']
 
     def fire(self, rule):
         if rule.get('speaker_follow') and self.sound_tail is not None:

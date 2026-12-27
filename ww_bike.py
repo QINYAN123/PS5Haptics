@@ -11,6 +11,7 @@ from ds_hid import effect_zones, effect_off
 from haptic_dsp import RATE
 
 HUD_TTL = 0.30
+MENU_SUPPRESSED = 'MENU_SUPPRESSED'
 BOOST_BAND = (45, 140)  # initial tuning for the low engine/boost sound, in Hz
 # Regions at 3840x2160, calibrated on the 2026-11-14 gamepad HUD.
 # Templates are normalized edge vectors from the 23:04:23, 23:05:04 and 23:05:20 captures.
@@ -38,11 +39,37 @@ def hud_templates():
 
 class BikeHud:
     def __init__(self):
-        self.templates = hud_templates()
+        self.error = None
+        try:
+            self.templates = hud_templates()
+            for name in HUD_BOXES:
+                t = self.templates[name]
+                if (t.ndim != 2 or not len(t) or t.shape[1] != 1386 or t.dtype.kind != 'f'
+                        or not np.isfinite(t).all() or not np.any(t)):
+                    raise ValueError(f'无效模板 {name}')
+        except Exception as exc:
+            # 文件解压、数组格式或版本不兼容只影响摩托识别。
+            self.templates = None
+            self.error = f'ww-bike-hud.npz 加载失败 ({type(exc).__name__})'
+        self._frame = self._frame_id = None
+        self.reset()
+
+    def reset(self):
         self.previous = 0.0
         self.state = ('other', 0.0)
 
-    def update(self, frame, pixel, now):
+    def update(self, frame, pixel, now, frame_id=None):
+        if self.templates is None:
+            return
+        # DXCam 单帧模式只返回新帧副本。持有上一份引用，避免对象地址被复用。
+        if frame_id is None:
+            if frame is self._frame:
+                return
+            self._frame = frame
+        elif frame_id == self._frame_id:
+            return
+        self._frame_id = frame_id
+
         def score(key):
             x0, y0, x1, y1 = HUD_BOXES[key]
             x0, y0 = pixel(x0, y0)
@@ -51,21 +78,27 @@ class BikeHud:
             if crop.size == 0:
                 return 0.0
             image = Image.fromarray(crop[..., :3][..., ::-1]).convert('L')
+            lo, hi = image.getextrema()
+            if hi - lo < 24:
+                return 0.0
             return float(np.max(self.templates[key] @ hud_feature(image)))
 
         bike = score('bike') >= 0.50 and score('boost') >= 0.65
+        confirmed = bike and score('r1') >= 0.72
         if bike:
             # Suppress combat on the first confirmed bike frame. Remap only after
             # two frames and a verified R1 boost label, including rail glide.
             mode = 'bike'
-            if now < self.previous and score('r1') >= 0.72:
+            if confirmed and now < self.previous:
                 mode = 'air' if score('pitch') >= 0.60 and score('l2') >= 0.72 and score('r2') >= 0.72 else 'boost'
             self.state = (mode, now + HUD_TTL)
         else:
             self.state = ('other', now + HUD_TTL)
-        self.previous = now + HUD_TTL if bike else 0.0
+        self.previous = now + HUD_TTL if confirmed else 0.0
 
     def current(self, now):
+        if self.templates is None:
+            return 'other', 0.0
         mode, deadline = self.state
         return (mode, deadline) if now < deadline else ('unknown', 0.0)
 
@@ -79,16 +112,23 @@ class BikeInput:
     """Run on the HID reader thread. Require neutral before changing the map."""
     def __init__(self):
         self.swapped = False
+        self._held = False
         self.wait_release = False
         self.boost_pressed = False
 
     def apply(self, report, swap):
         held = bool((report[9] & RIGHT_BUTTONS) or report[6] > 8)
-        if swap != self.swapped:
-            self.swapped = swap
-            self.wait_release = held
+        if report[8] & 15 == 6:
+            swap = False
         if not held:
+            self.swapped = swap
             self.wait_release = False
+        elif not self._held and swap != self.swapped:
+            # 首个报告已按下且尚未确认交换中立点，沿用原先的保护。
+            self.wait_release = swap
+            self.swapped = swap
+        self._held = held
+        swap = self.swapped
         self.boost_pressed = swap and not self.wait_release and report[6] >= (24 if self.boost_pressed else 38)
         if not swap and not self.wait_release:
             return report

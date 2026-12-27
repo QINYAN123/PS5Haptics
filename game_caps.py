@@ -12,6 +12,8 @@ ROOT = pathlib.Path(sys.executable).resolve().parent if getattr(sys, 'frozen', F
 NOT_GAMES = {'', 'explorer.exe', 'ps5haptics.exe', 'viiperhost.exe', 'python.exe', 'pythonw.exe', 'searchhost.exe',
              'shellexperiencehost.exe', 'startmenuexperiencehost.exe', 'applicationframehost.exe',
              'chrome.exe', 'msedge.exe', 'firefox.exe', 'steam.exe', 'steamwebhelper.exe', 'discord.exe',
+             'weixin.exe', 'wechat.exe', 'wechatappex.exe', 'qq.exe', 'tim.exe', 'dingtalk.exe',
+             'feishu.exe', 'lark.exe', 'telegram.exe', 'wecom.exe', 'wxwork.exe', 'ms-teams.exe', 'teams.exe',
              'chatgpt.exe', 'antigravity.exe', 'code.exe', 'cursor.exe', 'claude.exe', 'taskmgr.exe',
              'cmd.exe', 'powershell.exe', 'windowsterminal.exe'}   # often in front of a game
 

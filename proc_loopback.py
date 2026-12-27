@@ -385,7 +385,19 @@ class ProcSource(threading.Thread):
     def select(self, wanted, current, attached):
         mode, target = wanted
         if mode == 'game':
-            foreground = self.foreground_game(target)
+            from game_caps import NOT_GAMES
+            known = tuple(exe.lower() for exe in target if exe.lower() not in NOT_GAMES)
+            foreground = self.foreground_game(known)
+            if current and current[1].lower() in NOT_GAMES:
+                current = None
+            if foreground and foreground[1].lower() in NOT_GAMES:
+                foreground = None
+            if foreground and foreground[1].lower() not in known:
+                if current and current[1].lower() in known and _pid_alive(current[0]):
+                    return current
+                recognized = find_pid(*known)
+                if recognized:
+                    return recognized
             if foreground:
                 if (current and current[0] != foreground[0]
                         and current[1].lower() == foreground[1].lower() and _pid_alive(current[0])):

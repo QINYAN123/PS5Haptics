@@ -154,6 +154,10 @@ def find_dualsense_output(p, name=None, prefer_edge=None):
     candidates = [(i, d) for i, d in candidates if flags.get(d['name'], (None,))[0] is False]
     if not candidates:
         return None
+    if prefer_edge is not None:
+        candidates = [(i, d) for i, d in candidates if flags[d['name']][1] == bool(prefer_edge)]
+        if not candidates:
+            return None
     if name is not None:
         for _, d in candidates:
             if d['name'] == name:
@@ -161,9 +165,6 @@ def find_dualsense_output(p, name=None, prefer_edge=None):
         edge = bool(prefer_edge) if prefer_edge is not None else 'edge' in name.lower()
         matches = [d for _, d in candidates if flags.get(d['name']) == (False, edge)]
         return matches[0] if len(matches) == 1 else None
-    if prefer_edge is not None:
-        want = bool(prefer_edge)
-        candidates.sort(key=lambda item: (0 if flags.get(item[1]['name'], (False, 'edge' in item[1]['name'].lower()))[1] == want else 1, item[0]))
     return candidates[0][1]
 
 

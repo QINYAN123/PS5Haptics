@@ -23,6 +23,9 @@ import numpy as np
 
 from usbip_vhci import VHCI_DESCRIPTION, VHCI_ERROR, Vhci
 from ww_bike import BikeInput
+from input_trace import InputTrace
+
+EXPECTED_ASB_VERSION = 13
 
 ROOT = pathlib.Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else pathlib.Path(__file__).resolve().parent
 
@@ -172,12 +175,15 @@ class HostStartupCancelled(RuntimeError):
 
 
 class VirtualDualSense:
-    def __init__(self, log=print):
+    def __init__(self, log=print, input_edge_trace=False):
+        self.trace = InputTrace() if input_edge_trace else None
+        self.asb_version = None
         self.log = log
         self.proc = None; self.sock = None; self.send_lock = threading.Lock(); self.reader = None
         self.lock = threading.Lock()
         self.right_effect = None; self.left_effect = None; self.trigger_seq = 0
         self.rumble = (0, 0); self.compat_rumble = False; self.color = None
+        self.native_light_until = 0.
         self.wave = WaveBuffer(); self.frames = collections.Counter(); self.logs = collections.deque(maxlen=50)
         # the game's OWN controller-speaker channels (front L/R of the pad's audio): VIIPER measures their
         # peak before decimating the haptic channels. Games with native pad-speaker support (e.g. 影之刃零)
@@ -217,7 +223,9 @@ class VirtualDualSense:
                     if compatible or e1 & 0x02:
                         self.compat_rumble = compatible
                         self.rumble = (p[3], p[2]) if compatible else (0, 0)
-                    if e2 & 0x04: self.color = (p[27], p[28], p[29])
+                    if e2 & 0x04:
+                        self.color = (p[27], p[28], p[29])
+                        self.native_light_until = time.monotonic() + 1.
             elif t == 3 and len(p) >= 36:
                 vals = struct.unpack_from('<16h', p, 4)
                 self.wave.push(vals[0::2], vals[1::2])
@@ -252,6 +260,13 @@ class VirtualDualSense:
                 elif kind == b'L':
                     self.logs.append((payload[0] if payload else 0, payload[1:].decode('utf8', 'replace')))
                 elif kind == b'O':
+                    if len(payload) != 4:
+                        raise ValueError('ASB 握手版本长度无效')
+                    self.asb_version, = struct.unpack('<I', payload)
+                    if not self.asb_version:
+                        raise ValueError('ASB 版本无效')
+                    if self.asb_version != EXPECTED_ASB_VERSION:
+                        self.log(f'ASB 版本 {self.asb_version} 未验证，已测试版本 {EXPECTED_ASB_VERSION}')
                     with self.lock:
                         if self._closing.is_set() or self.error:
                             return
@@ -343,18 +358,19 @@ class VirtualDualSense:
     # gate[side] = raw threshold (0..255) or None. While set, the game sees that trigger as fully
     # released until the physical trigger passes the threshold (the adaptive "click" point), then
     # fully pressed - so a ready skill fires exactly at the click, not at the game's own early point.
-    def _apply_gate(self, report):
+    def _apply_gate(self, report, enabled=True):
         r = None
         for side, idx, bit in (('L', 5, 0x04), ('R', 6, 0x08)):
             raw = report[idx]
-            if raw <= 8:
+            threshold = self.gate.get(side) if enabled else None
+            if raw <= 8 and not report[9] & bit:
                 self._gate_pull.pop(side, None)
                 self._gate_down[side] = False
-                thr = self.gate.get(side)
+                thr = threshold
             else:
                 # Keep the same input mapping throughout a physical pull. A
                 # visual state change must not create a new game-side press.
-                thr = self._gate_pull.setdefault(side, self.gate.get(side))
+                thr = self._gate_pull.setdefault(side, threshold)
             if thr is None:
                 self._gate_down[side] = False
                 continue
@@ -367,21 +383,26 @@ class VirtualDualSense:
             r[9] = (r[9] | bit) if down else (r[9] & ~bit & 0xFF)
         return bytes(r) if r is not None else report
 
-    def forward(self, report):
+    def forward(self, report, raw_report=None):
         # Flush button, trigger and touch-contact edges immediately. Byte 7 is a
         # rolling packet counter, so including it would defeat motion throttling.
         if self._closing.is_set():
             return
         self.check_health()
         now = time.perf_counter()
+        trace = self.trace
+        if trace is not None:
+            trace.record('raw_hid', report if raw_report is None else raw_report)
         context = self.bike_context
         bike = context() if context is not None else 'other'
-        report = self.bike_input.apply(report, bike in ('boost', 'air'))
-        if bike == 'other' and not self.bike_input.wait_release:
-            report = self._apply_gate(report)
-        else:
-            self._gate_pull.clear()
-            self._gate_down.update(L=False, R=False)
+        mapped = report
+        report = self.bike_input.apply(mapped, bike in ('boost', 'air'))
+        if trace is not None:
+            trace.record('mapped', mapped, swapped=self.bike_input.swapped)
+        report = self._apply_gate(report, bike == 'other' and not self.bike_input.swapped
+                                  and not self.bike_input.wait_release)
+        if trace is not None:
+            trace.record('gated', report)
         stick_key = bytes(report[1:7])
         # 数字位和扳机起止、门控及半程边沿立即发送。其余模拟变化按摇杆节奏合并。
         ctrl_key = (report[8] & 0xF0, HAT_TO_DPAD.get(report[8] & 15, 0), report[9], report[10] & 7,
@@ -395,6 +416,8 @@ class VirtualDualSense:
             if dt < 0.002:
                 return
         state = asb_input(report)
+        if len(state) != 33:
+            raise ValueError('ASB 输入必须为 33 字节')
         try:
             with self.send_lock:
                 sock = self.sock
@@ -407,6 +430,8 @@ class VirtualDualSense:
             self._fail('发送输入超时' if isinstance(exc, socket.timeout) else f'发送输入失败：{exc}')
             self.check_health()
             return
+        if trace is not None:
+            trace.record('asb_sent', state)
         self._last_stick = stick_key; self._last_ctrl = ctrl_key; self._last_fw = now
         levels = (report[5] / 255, report[6] / 255)
         left = self.trigger_input[0] <= 0.5 < levels[0]
@@ -440,6 +465,8 @@ class VirtualDualSense:
         except Exception:
             pass
         self.sock = None
+        if self.trace is not None:
+            self.trace.disconnect()
         proc, self.proc = self.proc, None
         if proc is not None:
             try:

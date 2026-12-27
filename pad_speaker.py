@@ -264,6 +264,23 @@ def start_tap(real_name, log):
         return tap
 
 
+class SpeakerMusicGain:
+    """复用游戏混音门控，按 10 毫秒音频块平滑压低背景，保留原生独立声道。"""
+
+    def __init__(self):
+        self.gain = 1.0
+
+    def apply(self, samples, music_level):
+        target = 0.12 + 0.88 * min(1.0, max(0.0, music_level))
+        old = self.gain
+        if old == target:
+            return samples if old == 1.0 else samples * old
+        self.gain += (target - old) * (0.85 if target > old else 0.25)
+        if abs(target - self.gain) < 0.001:
+            self.gain = target
+        return samples * np.linspace(old, self.gain, len(samples), dtype=np.float32)
+
+
 class PadSpeakerTap(threading.Thread):
     """Follows the VIRTUAL DualSense's audio endpoint (any 'DualSense' render endpoint except the
     real pad's) and keeps its speaker channels (ch1/ch2 -> mono) in a small jitter buffer."""
@@ -274,7 +291,15 @@ class PadSpeakerTap(threading.Thread):
         super().__init__(daemon=True)
         self.real_name = real_name; self.log = log; self.stop_ev = stop_ev
         self.buf = collections.deque(); self.lock = threading.Lock(); self.n = 0; self.primed = False; self.underruns = 0; self._need_fade = False
+        self._last_sample = 0.0
         self.source = ''; self.peak = 0.0; self.last_sound = 0.0; self.error = None
+
+    def reset(self):
+        with self.lock:
+            self.buf.clear()
+            self.n = 0
+            self.primed = self._need_fade = False
+            self._last_sample = 0.0
 
     def sounding(self, within=1.0):
         return time.monotonic() - self.last_sound < within
@@ -293,9 +318,13 @@ class PadSpeakerTap(threading.Thread):
                 self.primed = True; fade = True
             if self.n < n:                                  # ran dry: wait for a full cushion instead of
                 self.primed = False; self.underruns += 1     # chopping the sound into 10 ms pieces (it buzzes)
-                if self.n <= 0:
-                    return np.zeros(n, np.float32)
                 out = np.zeros(n, np.float32)
+                last, self._last_sample = self._last_sample, 0.0
+                if self.n <= 0:
+                    k = min(n, self.FADE)
+                    if k > 1 and last:
+                        out[:k] = np.linspace(last, 0.0, k, dtype=np.float32)
+                    return out
                 tail = np.concatenate(list(self.buf)) if self.buf else np.zeros(0, np.float32)
                 self.buf.clear(); self.n = 0
                 avail = min(n, len(tail))
@@ -314,6 +343,7 @@ class PadSpeakerTap(threading.Thread):
             self.n -= n
             do_fade = fade or self._need_fade
             self._need_fade = False
+            self._last_sample = float(parts[-1][-1])
         out = np.concatenate(parts)
         if do_fade:
             k = min(self.FADE, len(out))
@@ -348,10 +378,7 @@ class PadSpeakerTap(threading.Thread):
                 self.source = ''
                 self.last_sound = 0.0
                 check = 0.0
-                with self.lock:
-                    self.buf.clear()
-                    self.n = 0
-                    self.primed = False
+                self.reset()
             if lb is None:
                 cooldown = 0.4 if self._was_connected else 2.0
                 if time.monotonic() - check < cooldown:
@@ -375,8 +402,7 @@ class PadSpeakerTap(threading.Thread):
                 x = lb.read()
             except Exception:                              # virtual pad went away
                 lb.close(); lb = None; self.source = ''; self.last_sound = 0.0; check = 0.0
-                with self.lock:
-                    self.buf.clear(); self.n = 0; self.primed = False
+                self.reset()
                 continue
             if len(x):
                 mono = (x[:, 0] + x[:, 1]) * 0.5

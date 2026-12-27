@@ -280,7 +280,7 @@ class HostRecovery(unittest.TestCase):
     def test_partial_read_timeout_then_eof(self):
         pad = xds.VirtualDualSense()
         pad.sock = Mock()
-        pad.sock.recv.side_effect = [b'O', socket.timeout(), b'\0\0', b'L\x03\0', b'\1ok', b'']
+        pad.sock.recv.side_effect = [b'O', socket.timeout(), b'\x04\0', b'\x0d\0\0\0', b'L\x03\0', b'\1ok', b'']
         pad._read_loop()
         self.assertEqual(pad.sock.recv.call_args_list[0].args, (3,))
         self.assertEqual(list(pad.logs), [(1, 'ok')])
@@ -560,13 +560,21 @@ class CaptureHealth(unittest.TestCase):
 
 
 class OutputRebind(unittest.TestCase):
-    def pick(self, flags, previous):
+    def pick(self, flags, previous, prefer_edge=None):
         devs = [dict(hostApi=1, name=name, maxOutputChannels=4) for name in flags]
         p = SimpleNamespace(get_host_api_info_by_type=lambda _: {'index': 1},
                             get_device_count=lambda: len(devs), get_device_info_by_index=devs.__getitem__)
         with patch.object(ds_audio, '_dualsense_endpoint_flags', return_value=flags):
-            dev = ds_audio.find_dualsense_output(p, previous)
+            dev = ds_audio.find_dualsense_output(p, previous, prefer_edge)
             return dev and dev['name']
+
+    def test_known_model_excludes_wrong_endpoint_even_with_matching_name(self):
+        for edge in (True, False):
+            name = 'DualSense Edge' if edge else 'DualSense'
+            flags = {name: (False, edge)}
+            self.assertIsNone(self.pick(flags, None, not edge))
+            self.assertIsNone(self.pick(flags, name, not edge))
+            self.assertEqual(self.pick(flags, None), name)
 
     def test_windows_renumbered_pad(self):
         self.assertEqual(self.pick({'15- DualSense': (False, False), '9- DualSense': (True, False)},
@@ -641,6 +649,62 @@ class OutputRebind(unittest.TestCase):
         self.assertIsNone(classify(['USB\\VID_054C', 'USB\\ROOT_HUB30']))
         self.assertTrue(classify(['USB\\ROOT_HUB30', 'ROOT\\USB\\0000']))
         self.assertFalse(classify(['USB\\ROOT_HUB30', 'PCI\\VEN_8086', 'ROOT\\ACPI_HAL']))
+
+
+class PhaseOneAudio(unittest.TestCase):
+    def test_exact_underrun_and_reset(self):
+        from pad_speaker import PadSpeakerTap
+        tap = PadSpeakerTap('real', Mock(), threading.Event())
+        for reset in (False, True):
+            tap.buf.append(np.full(1440, -0.4, np.float32))
+            tap.n = 1440
+            tap.pull(1440)
+            if reset:
+                tap.reset()
+            tail = tap.pull(480)
+            if not reset:
+                self.assertAlmostEqual(tail[0], -0.4)
+                self.assertTrue(np.all(np.diff(tail[:96]) > 0))
+            self.assertFalse(tail[0 if reset else 95:].any())
+            self.assertFalse(tap.pull(480).any())
+        self.assertEqual(tap.underruns, 1)
+
+    def test_speaker_suppression_reuses_level_and_smooths(self):
+        from pad_speaker import SpeakerMusicGain
+        from voice_gate import GameSoundGate
+        gain = SpeakerMusicGain()
+        x = np.ones(480, np.float32)
+        self.assertIs(gain.apply(x, 1), x)
+        gate = GameSoundGate()
+        level = gate.gain(x * 0, x * 0)
+        with patch.object(GameSoundGate, 'gain', side_effect=AssertionError):
+            start = gain.apply(x, level)
+            for _ in range(25):
+                tail = gain.apply(x, level)
+            attack = gain.apply(x, 1)
+        self.assertEqual(start[0], 1)
+        self.assertTrue(np.all(np.diff(start) < 0))
+        self.assertAlmostEqual(tail[-1], 0.12)
+        self.assertEqual(tail[-1], attack[0])
+        self.assertGreater(attack[-1], 0.8)
+        self.assertFalse(app.DEFAULTS['speaker_suppress_music'])
+
+    def test_communication_exclusions_and_pinned_priority(self):
+        runner = app.Runner(dict(app.DEFAULTS), Mock())
+        with (patch.object(app, 'foreground_window', return_value=1),
+              patch.object(app, 'foreground_process') as fg,
+              patch('ui_scifi.other_fullscreen', return_value=True) as fullscreen):
+            for name in 'Weixin WeChat WeChatAppEx QQ TIM DingTalk Feishu Lark Telegram Discord'.split():
+                fg.return_value = (9, name + '.exe')
+                self.assertIsNone(runner._foreground_game(()))
+            fullscreen.assert_not_called()
+        proc = plb.ProcSource(queue.Queue(), Mock(), threading.Event(), lambda _: (8, 'unknown.exe'))
+        request = ('game', ('game.exe',))
+        with patch.object(plb, '_pid_alive', return_value=True), patch.object(plb, 'find_pid', return_value=(5, 'game.exe')):
+            self.assertEqual(proc.select(request, (7, 'game.exe'), True)[0], 7)
+            self.assertEqual(proc.select(request, None, False)[0], 5)
+        with patch.object(plb, 'find_pid', return_value=(9, 'weixin.exe')):
+            self.assertEqual(proc.select(('pinned', 'weixin.exe'), None, False)[0], 9)
 
 
 class OutputContinuity(unittest.TestCase):

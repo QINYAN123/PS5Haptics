@@ -20,6 +20,9 @@ ROOT = pathlib.Path(sys.executable).resolve().parent if getattr(sys, 'frozen', F
 REPORT_DIR = ROOT / 'diagnostics'
 TL_KEYS = ('snd', 'nat', 'mot', 'fx', 'out_l', 'out_r')        # timeline columns, see Runner.timeline
 CFG_KEYS = ('scene', 'mode', 'fusion', 'trigger_mode', 'grip_profile', 'trigger_profile', 'grip_gain', 'trigger_gain', 'rumble_gain',
+            'speaker_suppress_music', 'input_edge_trace', 'ww_window_guard', 'ww_menu_guard', 'ww_renodx_auto', 'ww_hdr_drop_recovery',
+            'ww_capture_backend', 'ww_hdr_mode', 'ww_hdr_ui_nits', 'ww_concerto_fx',
+            'ww_combat_detection', 'ww_boss_fx', 'ww_freeze_compensation', 'ww_lightbar_hint',
             'speaker_mode', 'speaker_eq', 'speaker_volume', 'speaker_gain', 'speaker_output', 'capture', 'voice_gate', 'skip_center', 'pbz_fx', 'ww_fx', 'ww_vision',
             'grip_left_gain', 'grip_right_gain', 'trigger_left_gain', 'trigger_right_gain', 'swap_grips', 'volume_comp', 'foreground_exe',
             'trig_preset_L', 'trig_start_L', 'trig_strength_L', 'trig_end_L', 'trig_freq_L',
@@ -165,6 +168,20 @@ def _ww(out, problems):
         problems.append('鸣潮技能栏大多读不到：确认游戏是 16:9 全屏或无边框、在主显示器、界面大小为默认。')
 
 
+def vision_summary(stats):
+    ww = stats.get('ww')
+    status = ww[3] if ww and len(ww) > 3 else {}
+    trace = stats.get('input_trace')
+    return [
+        f"捕获后端={status.get('backend', 'idle')}  HDR={status.get('hdr', False)} "
+        f"UI={status.get('nits', 0)} nits  RenoDX={status.get('renodx', False)} "
+        f"98 nits 降级={status.get('recovery98', False)}  降级原因={status.get('degraded_reason') or '-'}",
+        f"窗口绑定={status.get('bound', False)}  generation={status.get('generation', 0)} "
+        f"场景={status.get('scene', 'INACTIVE')}  ASB 版本={stats.get('asb_version') or '-'}",
+        '分层输入跟踪 ' + (trace.format_summary() if trace is not None else '未启用'),
+    ]
+
+
 def collect(cfg=None, stats=None, timeline=None, log_path=None, running=False):
     cfg = cfg or {}; problems = []
     out = [f'PS5 手柄 · 声音触感 v{about.VERSION} 诊断报告  {time.strftime("%Y-%m-%d %H:%M:%S")}',
@@ -176,6 +193,7 @@ def collect(cfg=None, stats=None, timeline=None, log_path=None, running=False):
     _try(lambda: _intel(out, problems), '')
     out.append('')
     out.append('设置：' + '，'.join(f'{k}={cfg[k]}' for k in CFG_KEYS if k in cfg))
+    out.extend(vision_summary(stats or {}))
     if stats:
         keep = {k: v for k, v in stats.items() if isinstance(v, (int, float, str, bool, tuple)) and k not in ('level',)}
         out.append('运行状态：' + '，'.join(f'{k}={v}' for k, v in keep.items()))

@@ -741,6 +741,53 @@ class _RunnerTransitions:
             action()
 
 
+VISION_SWITCHES = {
+    'ww_concerto_fx': '协奏满时双脉冲', 'ww_combat_detection': '战斗感知',
+    'ww_boss_fx': '进入 Boss 战时轻震', 'ww_lightbar_hint': '灯条提示',
+    'ww_window_guard': '锁定前台游戏窗口', 'ww_menu_guard': '轮盘与菜单静音',
+    'ww_renodx_auto': 'RenoDX 自动校准', 'ww_hdr_drop_recovery': 'HDR 色域丢失时恢复亮度',
+    'ww_freeze_compensation': '演出期间暂停冷却计时', 'input_edge_trace': '分层输入诊断',
+    'speaker_suppress_music': '扬声器背景音乐抑制',
+}
+VISION_CHOICES = {
+    'ww_capture_backend': ('捕获后端', {'auto': '自动选择', 'dxgi': 'DXGI', 'wgc': 'WGC'}),
+    'ww_hdr_mode': ('HDR 模式', {'auto': '自动选择', 'off': '关闭 HDR', 'fp16': 'FP16'}),
+}
+
+
+def vision_vars(cfg):
+    default_on = {'ww_window_guard', 'ww_menu_guard', 'ww_renodx_auto', 'ww_hdr_drop_recovery'}
+    values = {k: tk.BooleanVar(value=cfg.get(k) if isinstance(cfg.get(k), bool) else (k in default_on))
+              for k in VISION_SWITCHES}
+    for key, (_, choices) in VISION_CHOICES.items():
+        val = cfg.get(key)
+        values[key] = tk.StringVar(value=val if val in choices else 'auto')
+    try:
+        nits = int(cfg.get('ww_hdr_ui_nits', 0))
+    except (TypeError, ValueError, OverflowError):
+        nits = 0
+    values['ww_hdr_ui_nits'] = tk.IntVar(value=nits if 40 <= nits <= 1000 else 0)
+    return values
+
+
+def vision_status(ww):
+    status = ww[3] if ww and len(ww) > 3 and isinstance(ww[3], dict) else {}
+    scenes = {'EXPLORE': '探索中', 'COMBAT': '战斗中', 'ULT_FREEZE': '演出中',
+              'BIKE': '摩托', 'MENU_SUPPRESSED': '轮盘与菜单静音'}
+    if not status.get('bound'):
+        return tr('降级运行' if status.get('degraded_reason') else '等待鸣潮窗口')
+    backend = str(status.get('backend', 'idle')).upper()
+    nits = status.get('nits', 0)
+    fields = [tr('已绑定'), backend,
+              f"HDR {nits:g} nits" if status.get('hdr') else 'SDR',
+              tr(scenes.get(status.get('scene'), '识别暂停'))]
+    for flag, label in [('renodx', 'RenoDX'), ('recovery98', '98 nits'), ('concerto', '协奏已满'),
+                        ('boss', 'Boss'), ('degraded_reason', '降级运行')]:
+        if status.get(flag):
+            fields.append(tr(label))
+    return '  ·  '.join(fields)
+
+
 def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     global ZH
     ZH = i18n.ui_font()                    # Korean / Japanese / English need fonts with their glyphs
@@ -799,6 +846,8 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     # ---- scenes: every usage scenario keeps its own complete setup
     SCENES = ('游戏', '影院', '音乐')
     STYLE_OF = {'游戏': '游戏', '影院': '影院', '音乐': '律动'}
+
+    V.update(vision_vars(cfg))
 
     def make_vars(vals):
         return {k: (tk.DoubleVar(value=v * 100) if k in PCT else tk.BooleanVar(value=v) if isinstance(v, bool)
@@ -899,6 +948,9 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     RESTART_KEYS = {'mode': '连接方式', 'pbz_fx': '影之刃零事件特调', 'ww_fx': '鸣潮事件特调',
                     'ww_vision': '鸣潮扳机', 'ww_skill_icons': '按技能图标就绪', 'ww_skill_shadow': '鸣潮识别对照记录', 'foreground_exe': '指定前台游戏',
                     'pbz_log_dir': '事件日志目录'}
+    RESTART_KEYS.update({k: '画面识别与提示' for k in (*VISION_SWITCHES, *VISION_CHOICES, 'ww_hdr_ui_nits')
+                         if k not in ('speaker_suppress_music', 'ww_lightbar_hint', 'input_edge_trace')})
+    RESTART_KEYS['input_edge_trace'] = VISION_SWITCHES['input_edge_trace']
     live = {'job': None}
 
     def restart():
@@ -919,7 +971,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
                 r = runner['r']; r.live_ver += 1
                 desired = r.effective(r.profile_key) if not demo_mode else cfg
                 pend = [name for k, name in RESTART_KEYS.items() if r.start_cfg.get(k) != desired.get(k)]
-                show_banner(pend)
+                show_banner(list(dict.fromkeys(pend)))
             else:
                 show_banner([])
         live['job'] = root.after(300, go)
@@ -1344,6 +1396,56 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     Toggle(p.body, '扳机按到咔哒点才释放', V['ww_click_gate'], '技能就绪时，扳机要按过咔哒点游戏才收到按键，不会误放技能（仅原生透传）', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '鸣潮事件特调', V['ww_fx'], '配合「按技能图标就绪」使用。识别到释放大招、声骸或共鸣回路特殊技时，追加专属握把震动。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
 
+    def vision_section(title):
+        tk.Label(p.body, text=title, bg=PANEL, fg=GREEN, font=(ZH, 11, 'bold'),
+                 anchor='w').pack(fill='x', pady=(px(16), px(6)))
+
+    def vision_toggle(key, sub=''):
+        Toggle(p.body, VISION_SWITCHES[key], V[key], sub, color=GREEN,
+               wrap=820).pack(fill='x', pady=px(4))
+
+    vision_section('画面识别与提示')
+    ww_status = tk.Label(p.body, text='等待鸣潮窗口', bg=PANEL, fg=DIM, font=(ZH, 9),
+                         anchor='w', justify='left', wraplength=px(820))
+    ww_status.pack(fill='x', pady=(0, px(6)))
+    vision_toggle('ww_concerto_fx')
+    vision_toggle('ww_combat_detection')
+    vision_toggle('ww_boss_fx', '需开启战斗感知')
+    vision_toggle('ww_lightbar_hint', '跟随协奏和 Boss 提示短暂亮起，游戏控制灯条时暂停。')
+    vision_toggle('ww_window_guard')
+    vision_toggle('ww_menu_guard')
+    vision_section('高级捕获与诊断')
+    for key, (title, choices) in VISION_CHOICES.items():
+        row = tk.Frame(p.body, bg=PANEL)
+        row.pack(fill='x', pady=px(4))
+        tk.Label(row, text=title, bg=PANEL, fg=TEXT, font=(ZH, 10), width=18, anchor='w').pack(side='left')
+        display = tk.StringVar(value=choices[V[key].get()])
+        codes = {label: code for code, label in choices.items()}
+        display.trace_add('write', lambda *_, d=display, v=V[key], c=codes: v.set(c[d.get()]))
+        Segmented(row, display, tuple(codes), cell=106, color=GREEN).pack(side='left')
+    nits = V['ww_hdr_ui_nits']
+    auto_nits = tk.BooleanVar(value=not nits.get())
+    manual_nits = tk.IntVar(value=nits.get() or 203)
+    Toggle(p.body, '自动亮度', auto_nits, color=GREEN).pack(fill='x', pady=px(4))
+    nits_row = tk.Frame(p.body, bg=PANEL)
+    nits_row.pack(fill='x')
+    nits_slider = Slider(nits_row, '界面亮度', manual_nits, 40, 1000, unit=' nits', color=GREEN)
+
+    def sync_nits(*_):
+        if auto_nits.get():
+            nits_slider.pack_forget()
+            nits.set(0)
+        else:
+            nits_slider.pack(fill='x')
+            nits.set(manual_nits.get())
+    sync_nits()
+    auto_nits.trace_add('write', sync_nits)
+    manual_nits.trace_add('write', sync_nits)
+    vision_toggle('ww_renodx_auto')
+    vision_toggle('ww_hdr_drop_recovery')
+    vision_toggle('ww_freeze_compensation', '需开启按技能图标就绪')
+    vision_toggle('input_edge_trace')
+
     p = module('影之刃零', 'PHANTOM BLADE ZERO', MAG, '需要另装事件记录 mod（PS5EventLog，发布包「影之刃零事件mod」文件夹）。mod 只记录事件，不改变游戏行为。')
     Toggle(p.body, '影之刃零事件特调', V['pbz_fx'], '格挡 / 精准格挡 / 完美格挡 / 完美闪避 / 受击 / 破防 / 处决分别给不同的握把、扳机和扬声器反馈', color=MAG, wrap=820).pack(fill='x', pady=px(4))
     fr = tk.Frame(p.body, bg=PANEL); fr.pack(fill='x', pady=(px(8), px(2)))
@@ -1752,6 +1854,8 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         fr = tk.Frame(pnl.body, bg=PANEL); fr.pack(fill='x', pady=(px(8), 0))
         tk.Label(fr, text='输出到', bg=PANEL, fg=TEXT, font=(ZH, 10), width=6 if i18n.LANG == 'zh' else 10, anchor='w').pack(side='left')
         Segmented(fr, sv['speaker_output'], ('扬声器', '耳机孔'), cell=124, color=BLUE, rec='扬声器').pack(side='left')
+        Toggle(pnl.body, VISION_SWITCHES['speaker_suppress_music'], V['speaker_suppress_music'],
+               color=BLUE).pack(fill='x', pady=(px(8), 0))
         Slider(pnl.body, '扬声器音量', sv['speaker_volume'], 0, 100, color=BLUE).pack(fill='x', pady=(px(8), 0))
         Slider(pnl.body, '音量增益', sv['speaker_gain'], 50, 800, color=BLUE, step=10,
                hint='默认 1.5x；偏小可调高（最高 8.0x），偏大或爆音可调低', fmt=lambda v: f'{v / 100:.1f}x').pack(fill='x', pady=(px(4), 0))
@@ -3036,6 +3140,8 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
             fg = root.state() != 'iconic'               # minimised: nothing to draw
         except Exception:
             fg = True
+        if ww_status.winfo_ismapped():
+            ww_status.configure(text=vision_status(s.get('ww')))
         if 'sync_layout' in map_state:
             map_state['sync_layout']()
         if cur['p'] == '按键映射' and fg:
@@ -3078,6 +3184,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
             else:
                 hexes.update_vals(None, '切到鸣潮后自动识别技能栏' if run else '未启动')
             fxl = s.get('fx_last')
+            fxl = {'concerto_ready': '协奏已满', 'boss_enter': '进入 Boss 战'}.get(fxl, fxl)
             if fxl and fxl != ev_state['last']:
                 if ev_state['last'] is None:
                     ev_box.configure(state='normal'); ev_box.delete('1.0', 'end'); ev_box.configure(state='disabled')

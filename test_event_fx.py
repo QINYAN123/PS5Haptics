@@ -120,6 +120,82 @@ def test_priority_and_masking():
         assert all(v[1].get('freq') != 65 for v in fx.voices)                                 # dull normal cue dropped
 
 
+def test_vision_hints():
+    from ww_rules import HINT_RULES
+    for cfg in ({}, {'ww_boss_fx': True}, {'ww_combat_detection': True}):
+        off = EventFX(cfg)
+        for name in HINT_RULES:
+            assert off.feed('ww', name, '') is None
+        assert off.render_active(HOP) is None and off.last_event == 0
+    fx = EventFX(dict(ww_concerto_fx=True, ww_combat_detection=True, ww_boss_fx=True))
+    assert fx.feed('ww', 'concerto_ready', 'ready') == 'concerto_ready'
+    start, first, _ = fx.voices[0]
+    second_start, second, _ = fx.voices[1]
+    assert (first['freq'], first['dur'], second['freq'], second['dur']) == (185, 24, 235, 16)
+    assert second_start - start == int(.074 * RATE)
+    assert not fx.feed('ww', 'boss_enter', 'enter')
+    l, r = fx.render_active(int(.1 * RATE))
+    assert np.max(np.abs(l[:int(.024 * RATE)])) > .1
+    assert not np.any(l[int(.024 * RATE):int(.074 * RATE)])
+    assert np.max(np.abs(r[int(.074 * RATE):])) > .1
+    assert not fx.feed('ww', 'concerto_ready', 'ready')
+    fx.render_active(int(1.4 * RATE))
+    assert fx.feed('ww', 'concerto_ready', 'ready')
+    fx.cancel_hints()
+    assert not fx.voices
+    assert fx.feed('ww', 'boss_enter', 'enter') == 'boss_enter'
+    assert fx.voices[0][1]['freq'] < 100
+    fx.render_active(RATE)
+    assert not fx.feed('ww', 'boss_enter', 'enter')
+    assert not fx.has_native_gain() and fx.last_event == 0
+    assert fx.triggers() == (None, None) and not fx.speaker_on()
+    fx.feed('ww', 'liberation', 'cast')
+    assert fx.has_native_gain() and fx.triggers()[1]
+    fx.clear_vision()
+    assert not fx.voices and fx.triggers() == (None, None) and not fx.has_native_gain()
+
+
+def test_lightbar_restore_and_native_priority():
+    from event_fx import LightHint
+    from xds import VirtualDualSense
+    pad = VirtualDualSense()
+    hint = LightHint()
+    assert hint.game_until(None) == 0.
+    assert hint.game_until(type('Bridge', (), {'color': (5, 7, 8)})()) == float('inf')
+    original = (1, 2, 3)
+    assert hint.resolve(1., False) is None
+    hint.begin('concerto_ready', 1., original)
+    assert hint.resolve(1., True) == hint.COLORS['concerto_ready']
+    assert hint.resolve(1.17, True) == original
+    assert hint.resolve(1.2, True) is None
+    hint.begin('boss_enter', 2., original)
+    assert hint.resolve(2.05, False) == original
+    now = time.monotonic()
+    hint.begin('boss_enter', now, original)
+    game = (32, 24, 255)
+    report = bytearray(30)
+    report[1] = 4
+    report[27:] = bytes(game)
+    pad._on_raw(bytes([1, 30, 0]) + report)
+    assert pad.native_light_until > now
+    assert hint.resolve(now, True, pad.native_light_until, pad.color) == game
+    hint.begin('concerto_ready', now, original, pad.native_light_until)
+    assert hint.resolve(now, True) is None
+    # 未知原色不强刷硬编码蓝光 (0, 80, 255)
+    unknown = LightHint()
+    unknown.begin('concerto_ready', 1., None)
+    assert unknown.restore is None
+    assert unknown.resolve(1., True) is None
+    # commit=False 在写入失败时保留恢复态，直到显式 clear_restore()
+    retry = LightHint()
+    retry.begin('boss_enter', 1., original)
+    assert retry.resolve(1.2, True, commit=False) == original
+    assert retry.restore == original
+    assert retry.resolve(1.3, True, commit=False) == original
+    retry.clear_restore()
+    assert retry.restore is None
+
+
 def replay(path):
     with tempfile.TemporaryDirectory() as d:
         fx = fx_with(d)
@@ -142,7 +218,7 @@ def replay(path):
 
 
 if __name__ == '__main__':
-    for f in (test_perfect_vs_normal, test_dodge_not_parry, test_hit_levels_and_cooldown,
+    for f in (test_vision_hints, test_lightbar_restore_and_native_priority, test_perfect_vs_normal, test_dodge_not_parry, test_hit_levels_and_cooldown,
               test_tail_skips_history_and_follows, test_render_cost, test_priority_and_masking):
         f(); print('ok', f.__name__)
     if len(sys.argv) > 1:

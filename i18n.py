@@ -1,4 +1,4 @@
-"""Interface languages: 中文 / English / 日本語 / 한국어.
+"""Interface languages: 简中 / 繁中 / English / 日本語 / 한국어.
 
 The program works in Chinese internally (settings values, mode / scene names, log text). Text is
 translated only when it is SHOWN: tr() is applied by the UI at every place text reaches the screen.
@@ -6,7 +6,7 @@ Lookup order: exact phrase -> template with {} placeholders -> glossary phrase r
 """
 import re
 
-LANGS = [('zh', '中'), ('en', 'EN'), ('ja', '日'), ('ko', '한')]
+LANGS = [('zh', '中'), ('zh-TW', '繁'), ('en', 'EN'), ('ja', '日'), ('ko', '한')]
 LANG = 'zh'
 
 # zh, en, ja, ko
@@ -886,7 +886,57 @@ GLOSSARY = [
     ('、', ', ', '、', ', '), ('（', ' (', '（', ' ('), ('）', ')', '）', ')'), ('：', ': ', '：', ': '), ('，', ', ', '、', ', '), ('。', '. ', '。', '. '),
 ]
 
-_IDX = {'en': 1, 'ja': 2, 'ko': 3}
+# New settings keep the existing Chinese keys and Korean translations.
+# zh, en, ja, ko, zh-TW
+VISION_TEXT = [
+    ('扬声器背景音乐抑制', 'Reduce music on the controller speaker', 'コントローラーのBGMを抑える', '컨트롤러 스피커 배경 음악 줄이기', '抑制控制器喇叭的背景音樂'),
+    ('协奏满时双脉冲', 'Double pulse at full Concerto Energy', '協奏エネルギー満タンで2回振動', '협주 에너지 충전 시 두 번 진동', '協奏能量滿時震動兩次'),
+    ('战斗感知', 'Detect combat', '戦闘を検出', '전투 감지', '戰鬥偵測'),
+    ('进入 Boss 战', 'Boss fight started', 'ボス戦開始', '보스전 시작', '進入 Boss 戰'),
+    ('进入 Boss 战时轻震', 'Pulse when a boss fight starts', 'ボス戦開始時に軽く振動', '보스전 시작 시 약한 진동', '進入 Boss 戰時輕震'),
+    ('需开启战斗感知', 'Requires combat detection', '戦闘の検出が必要です', '전투 감지를 켜세요', '需開啟戰鬥偵測'),
+    ('灯条提示', 'Light bar hints', 'ライトバー通知', '라이트 바 알림', '光條提示'),
+    ('跟随协奏和 Boss 提示短暂亮起，游戏控制灯条时暂停。', 'Briefly flash with Concerto and boss pulses unless the game controls the light bar.', '協奏とボスの振動に合わせて短く点灯します。ゲームの制御を優先します。', '협주 및 보스 알림에 맞춰 잠깐 켜집니다. 게임 제어가 우선입니다.', '隨協奏和 Boss 提示短暫亮起，遊戲控制光條時暫停。'),
+    ('锁定前台游戏窗口', 'Lock to the foreground game window', '前面のゲームウィンドウに固定', '포그라운드 게임 창 고정', '鎖定前景遊戲視窗'),
+    ('轮盘与菜单静音', 'Mute hints in menus and on the wheel', 'メニューとホイールで通知を停止', '메뉴 및 휠에서 알림 끄기', '輪盤與選單靜音'),
+    ('画面识别与提示', 'Screen detection and hints', '画面認識と通知', '화면 인식 및 알림', '畫面辨識與提示'),
+    ('高级捕获与诊断', 'Advanced capture and diagnostics', 'キャプチャの詳細設定と診断', '고급 캡처 및 진단', '進階擷取與診斷'),
+    ('捕获后端', 'Capture backend', 'キャプチャ方式', '캡처 방식', '擷取後端'),
+    ('HDR 模式', 'HDR mode', 'HDR モード', 'HDR 모드', 'HDR 模式'),
+    ('界面亮度', 'UI brightness', 'UI の明るさ', 'UI 밝기', '介面亮度'),
+    ('自动亮度', 'Auto brightness', '明るさを自動調整', '자동 밝기', '自動亮度'),
+    ('自动选择', 'Auto', '自動', '자동', '自動選擇'),
+    ('关闭 HDR', 'HDR off', 'HDR オフ', 'HDR 끄기', '關閉 HDR'),
+    ('RenoDX 自动校准', 'Auto-calibrate with RenoDX', 'RenoDX で自動補正', 'RenoDX 자동 보정', 'RenoDX 自動校準'),
+    ('HDR 色域丢失时恢复亮度', 'Recover brightness after HDR color space loss', 'HDR 色空間の消失時に明るさを補正', 'HDR 색 공간 손실 시 밝기 복구', 'HDR 色域遺失時恢復亮度'),
+    ('演出期间暂停冷却计时', 'Pause cooldowns during ultimate animations', '演出中はクールタイムを一時停止', '연출 중 쿨타임 일시 정지', '演出期間暫停冷卻計時'),
+    ('需开启按技能图标就绪', 'Requires skill icon recognition', 'スキルアイコンの認識が必要です', '스킬 아이콘 인식 필요', '需開啟依技能圖示判定就緒'),
+    ('分层输入诊断', 'Input diagnostics by stage', '入力経路の診断', '단계별 입력 진단', '分層輸入診斷'),
+    ('等待鸣潮窗口', 'Waiting for Wuthering Waves', '鳴潮のウィンドウを待機中', '명조 창 대기 중', '等待鳴潮視窗'),
+    ('已绑定', 'Bound', '接続済み', '연결됨', '已繫結'),
+    ('降级运行', 'Fallback', '代替動作', '대체 모드', '降級運作'),
+    ('探索中', 'Exploring', '探索中', '탐색 중', '探索中'),
+    ('战斗中', 'In combat', '戦闘中', '전투 중', '戰鬥中'),
+    ('演出中', 'Ultimate animation', '演出中', '연출 중', '演出中'),
+    ('摩托', 'Bike', 'バイク', '바이크', '摩托車'),
+    ('协奏已满', 'Concerto full', '協奏満タン', '협주 충전 완료', '協奏已滿'),
+    ('识别暂停', 'Detection paused', '認識を一時停止', '인식 일시 정지', '辨識暫停'),
+]
+
+
+def _traditional(text):
+    # Convert legacy Simplified Chinese strings using Windows NLS.
+    import ctypes as c
+    try:
+        buf = c.create_unicode_buffer(2 * len(text) + 2)
+        if c.windll.kernel32.LCMapStringW(0x404, 0x04000000, text, -1, buf, len(buf)):
+            return buf.value
+    except (AttributeError, OSError):
+        pass
+    return text
+
+
+_IDX = {'zh-TW': 0, 'en': 1, 'ja': 2, 'ko': 3}
 _exact = {}
 _templates = []
 _gloss = []
@@ -895,11 +945,19 @@ _CJK = re.compile(r'[一-鿿]')
 
 def set_lang(lang):
     global LANG, _exact, _templates, _gloss
+    if lang in ('zh_TW', 'zh-Hant', 'zh-tw'):
+        lang = 'zh-TW'
     LANG = lang if lang in _IDX or lang == 'zh' else 'zh'
+    _exact = {}
+    _templates = []
+    _gloss = []
     if LANG == 'zh':
         return
     i = _IDX[LANG]
-    _exact = {row[0]: row[i] for row in T}
+    _exact = {row[0]: row[i or 4] for row in VISION_TEXT}
+    if LANG == 'zh-TW':
+        return
+    _exact.update({row[0]: row[i] for row in T})
     _templates = []
     for row in TEMPLATES:
         parts = row[0].split('{}')
@@ -915,6 +973,8 @@ def tr(s):
     t = _exact.get(s)
     if t is not None:
         return t
+    if LANG == 'zh-TW':
+        return _traditional(s)
     for rx, out in _templates:
         m = rx.match(s)
         if m:
@@ -946,5 +1006,5 @@ def system_lang():
 
 def ui_font():
     """Font that has the glyphs of the current language."""
-    return {'ko': 'Malgun Gothic', 'ja': 'Yu Gothic UI', 'en': 'Segoe UI'}.get(LANG, 'Microsoft YaHei UI')
+    return {'zh-TW': 'Microsoft JhengHei UI', 'ko': 'Malgun Gothic', 'ja': 'Yu Gothic UI', 'en': 'Segoe UI'}.get(LANG, 'Microsoft YaHei UI')
 

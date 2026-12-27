@@ -19,6 +19,25 @@ STATE_TRIGGERS = {
     'L': ('echo', effect_weapon(2, 5, 4), 145),
 }
 
+HINT_RULES = {
+    'concerto_ready': {
+        'kind': 'ww', 'name': 'concerto_ready', 'fn_has': ['concerto_ready'],
+        'cooldown': 1500, 'group': 'ww_hint', 'priority': 20,
+        'grip': [dict(freq=185, dur=24, amp=.34, decay=10, pan=L_HAND),
+                 dict(freq=235, dur=16, delay=74, amp=.30, decay=7, pan=R_HAND)]},
+    'boss_enter': {
+        'kind': 'ww', 'name': 'boss_enter', 'fn_has': ['boss_enter'],
+        'cooldown': 10000, 'group': 'ww_hint', 'priority': 10,
+        'grip': [dict(freq=70, dur=90, amp=.30, attack=5, decay=36)]},
+}
+
+
+def hint_enabled(cfg, name):
+    if name == 'concerto_ready':
+        return bool(cfg.get('ww_concerto_fx'))
+    return name == 'boss_enter' and bool(cfg.get('ww_combat_detection') and cfg.get('ww_boss_fx'))
+
+
 RULES = [
     {"name": "大招释放", "kind": "ww", "fn_has": ["liberation"], "detail_has": ["cast"], "cooldown": 0,
      "group": "ww_liberation", "priority": 90,

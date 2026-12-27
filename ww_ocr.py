@@ -10,13 +10,50 @@ brightest pixels of a sufficiently contrasted crop, and the regex rejects anythi
 countdown, so bright icon art cannot be read as a cooldown.
 """
 from collections import OrderedDict
+from functools import lru_cache
+import unicodedata
 import pathlib
 import re
 import sys
 import numpy as np
 from PIL import Image
 
-CD_RE = re.compile(r'(\d{1,2})\.(\d)')
+CD_RE = re.compile(r'(?<!\d)(\d{1,2})\.(\d)(?!\d)')
+
+
+def _number(text):
+    match = CD_RE.search(unicodedata.normalize('NFKC', text))
+    return float(match[0]) if match else None
+
+
+@lru_cache(maxsize=8)
+def _ellipse(radius):
+    y, x = np.ogrid[-radius:radius + 1, -radius:radius + 1]
+    return (x * x + y * y) <= radius * radius
+
+
+def highlight_mask(minimum):
+    from scipy.ndimage import white_tophat
+    radius = max(1, min(8, round(minimum.shape[1] / 40)))
+    return white_tophat(minimum, footprint=_ellipse(radius)) >= 7
+
+
+def _digits(mask):
+    from scipy.ndimage import label, find_objects
+    if not 12 <= np.count_nonzero(mask) <= mask.size * .55:
+        return False
+    components, count = label(mask)
+    if not 2 <= count <= 120:
+        return False
+    height, width = mask.shape
+    candidates = 0
+    for y, x in find_objects(components):
+        h, w = y.stop - y.start, x.stop - x.start
+        if max(4, height // 8) <= h < height and 1 <= w <= min(width * .45, 1.2 * h):
+            candidates += 1
+            if candidates >= 2:
+                return True
+    return False
 
 
 def model_dir():
@@ -79,7 +116,7 @@ class CDReader:
             if i != prev and i != 0:
                 text.append(self.chars[i] if i < len(self.chars) else '')
             prev = i
-        result = ''.join(text)
+        result = unicodedata.normalize('NFKC', ''.join(text))
         self.cache[key] = result
         if len(self.cache) > 48:
             self.cache.popitem(last=False)
@@ -87,5 +124,23 @@ class CDReader:
 
     def cooldown(self, bgra):
         """Seconds of cooldown shown on the icon, or None if there is no countdown."""
-        m = CD_RE.search(self.recognize(self.white_mask(bgra)))
-        return float(f'{m.group(1)}.{m.group(2)}') if m else None
+        white = self.white_mask(bgra)
+        number = _number(self.recognize(white))
+        if number is not None:
+            return number
+        minimum = np.minimum(np.minimum(bgra[..., 0], bgra[..., 1]), bgra[..., 2])
+        lo, hi = int(minimum.min()), int(minimum.max())
+        if hi - lo < 7:
+            return None
+        level = (lo + hi) // 2
+        dark = bgra[..., :3].max(-1) <= level
+        if _digits(dark):
+            number = _number(self.recognize(dark))
+            if number is not None:
+                return number
+        elif not (_digits(white) or _digits(minimum > level)):
+            return None
+        strokes = highlight_mask(minimum)
+        if _digits(strokes) and not np.array_equal(strokes, white):
+            return _number(self.recognize(strokes))
+        return None

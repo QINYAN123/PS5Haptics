@@ -246,7 +246,9 @@ def test_tap_buffer():
     push(); push(); out = t.pull(480)
     assert out[0] == 0.0 and out[-1] == 0.5 and 0 < out[48] < 0.5        # starts with a short fade, no click
     assert np.all(t.pull(480) == 0.5) and np.all(t.pull(480) == 0.5)
-    assert not np.any(t.pull(480)) and t.underruns == 1 and not t.primed  # ran dry: rebuild the cushion
+    fade = t.pull(480)
+    assert fade[0] == 0.5 and not np.any(fade[t.FADE - 1:])  # 首次欠载平滑淡出
+    assert not np.any(t.pull(480)) and t.underruns == 1 and not t.primed
     for _ in range(300):
         push()
     assert t.n >= 480 * 300; t.primed = True; t.pull(480)
@@ -2168,7 +2170,125 @@ def test_trigger_short_write():
     assert not h.set_triggers(off, off)
 
 
+def test_v2339_vision_contract():
+    import ast
+    from unittest.mock import Mock, patch
+    import about
+    import i18n
+    import ps5_haptics_app as app
+    import selfcheck
+    import ui_scifi as ui
+
+    assert about.VERSION == '2.3.39'
+    defaults = dict(ww_capture_backend='auto', ww_hdr_mode='auto', ww_hdr_ui_nits=0,
+                    ww_window_guard=True, ww_menu_guard=True, ww_renodx_auto=True,
+                    ww_hdr_drop_recovery=True, ww_concerto_fx=False, ww_boss_fx=False,
+                    ww_combat_detection=False, ww_freeze_compensation=False, ww_lightbar_hint=False,
+                    speaker_suppress_music=False, input_edge_trace=False)
+    assert len(defaults) == 14
+    for key, value in defaults.items():
+        assert app.DEFAULTS[key] == value and type(app.DEFAULTS[key]) == type(value)
+        assert key in selfcheck.CFG_KEYS
+    assert set(defaults) == set(ui.VISION_SWITCHES) | set(ui.VISION_CHOICES) | {'ww_hdr_ui_nits'}
+    status = dict(backend='wgc', bound=True, scene='COMBAT', hdr=True, nits=98,
+                  recovery98=True, renodx=True, degraded_reason='test', boss=True)
+    trace = Mock()
+    trace.format_summary.return_value = 'edge-test'
+    stats = dict(ww=({}, 3, '', status), input_trace=trace, asb_version=13)
+    with patch.object(selfcheck, '_try', return_value=None):
+        _, report = selfcheck.collect(defaults, stats)
+    assert all(f'{k}={v}' in report for k, v in defaults.items())
+    assert all(s in report for s in ['wgc', 'HDR=True', '98 nits', 'RenoDX=True', '窗口绑定=True',
+                                     'ASB 版本=13', 'edge-test'])
+    original = i18n.LANG
+    try:
+        for lang, col in (('zh', 0), ('zh-TW', 4), ('en', 1), ('ja', 2), ('ko', 3)):
+            i18n.set_lang(lang)
+            assert lang == i18n.LANG and lang in dict(i18n.LANGS)
+            for row in i18n.VISION_TEXT:
+                assert row[col].strip() and i18n.tr(row[0]) == row[col], (lang, row)
+            assert '98 nits' in ui.vision_status(stats['ww'])
+        i18n.set_lang('zh-TW')
+        with patch.object(threading.Thread, 'start'):
+            saved = []
+            root = ui.run_ui(dict(app.DEFAULTS, ww_capture_backend='wgc', ww_hdr_ui_nits=203),
+                             ui.DemoRunner, lambda cfg: saved.append(dict(cfg)), lambda: '')
+            try:
+                root._detail('鸣潮')
+                root.update_idletasks()
+                variables = ui.vision_vars(defaults)
+                assert {k: v.get() for k, v in variables.items()} == defaults
+                bad_vars = ui.vision_vars({'ww_window_guard': 'abc', 'ww_concerto_fx': 'bad'})
+                assert bad_vars['ww_window_guard'].get() is True
+                assert bad_vars['ww_concerto_fx'].get() is False
+                assert ui.vision_status(({}, 0, '', {'bound': True}))
+
+                def descendants(widget):
+                    for child in widget.winfo_children():
+                        yield child
+                        yield from descendants(child)
+
+                widgets = list(descendants(root))
+                pending = []
+                with patch.object(root, 'after', side_effect=lambda ms, fn: pending.append(fn)):
+                    for key, label in ui.VISION_SWITCHES.items():
+                        toggle = next(w for w in widgets if isinstance(w, ui.Toggle)
+                                      and w.l1.cget('text') == i18n.tr(label))
+                        toggle.var.set(not defaults[key])
+                    for key, (_, choices) in ui.VISION_CHOICES.items():
+                        seg = next(w for w in widgets if isinstance(w, ui.Segmented)
+                                   and w.opts == list(choices.values()))
+                        if key == 'ww_capture_backend':
+                            assert seg.var.get() == 'WGC'
+                        seg.var.set(choices['dxgi' if key == 'ww_capture_backend' else 'fp16'])
+                    slider = next(w for w in widgets if isinstance(w, ui.Slider) and w.label == '界面亮度')
+                    assert slider.var.get() == 203
+                    slider.var.set(360)
+                pending[-1]()
+                assert saved[-1]['ww_capture_backend'] == 'dxgi' and saved[-1]['ww_hdr_mode'] == 'fp16'
+                assert saved[-1]['ww_hdr_ui_nits'] == 360
+                assert all(saved[-1][k] != defaults[k] for k in ui.VISION_SWITCHES)
+            finally:
+                destroy_test_root(root)
+    finally:
+        i18n.set_lang(original)
+    # L2: 切回 zh / zh-TW 时必须清空 _exact/_templates/_gloss，无英文残留。
+    i18n.set_lang('en')
+    assert i18n._templates and i18n._gloss
+    i18n.set_lang('zh-TW')
+    assert not i18n._templates and not i18n._gloss
+    i18n.set_lang('zh')
+    assert not i18n._exact and not i18n._templates and not i18n._gloss
+    i18n.set_lang(original)
+
+    directory = pathlib.Path(__file__).parent
+    # M4: _open_vision 调用处必须传入实时 self.cfg 而非静态 self.start_cfg。
+    app_tree = ast.parse((directory / 'ps5_haptics_app.py').read_text('utf-8-sig'))
+    vision_calls = [n for n in ast.walk(app_tree)
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                    and n.func.attr == '_open_vision']
+    assert len(vision_calls) == 1
+    cfg_kw = next(kw for kw in vision_calls[0].keywords if kw.arg == 'cfg')
+    assert isinstance(cfg_kw.value, ast.Attribute) and cfg_kw.value.attr == 'cfg'
+    spec = ast.parse((directory / 'PS5Haptics.spec').read_text('utf8'))
+    hidden = {n.value for n in ast.walk(spec) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+    assert {'input_trace', 'ww_geometry', 'ww_hdr', 'ww_scene', 'ww_capture', 'ww_detectors',
+            'ww_window', 'ww_wgc', 'ww_ocr', 'ww_vision', 'ww_skill_visual'} <= hidden
+    forbidden = {'SendInput', 'keybd_event', 'mouse_event', 'SendMessageW', 'PostMessageW',
+                 'ReadProcessMemory', 'WriteProcessMemory', 'send_input', 'send_report',
+                 'press_button', 'release_button', 'set_button', 'set_key', 'keyDown', 'keyUp'}
+    for path in directory.glob('ww_*.py'):
+        tree = ast.parse(path.read_text('utf-8-sig'))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                name = getattr(node.func, 'attr', getattr(node.func, 'id', ''))
+                assert name not in forbidden, (path.name, name)
+            if isinstance(node, ast.Attribute):
+                assert node.attr != 'gate', path.name
+
+
 if __name__ == '__main__':
+    test_v2339_vision_contract()
     test_trigger_short_write()
     test_silent_source_releases_audio_triggers(retry_release=True)
     test_silent_source_releases_audio_triggers(reconnect=True)
