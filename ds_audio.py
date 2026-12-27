@@ -102,39 +102,44 @@ def _dualsense_endpoint_flags():
             comtypes.CoUninitialize()
 
 
-def _enumerate_pad_outputs():
+def _endpoint_flags(dev, ep_name):
+    """查询单个 DualSense 端点的 (is_virtual_usbip, is_edge) 标志。"""
     from ctypes import byref, create_unicode_buffer, c_uint32, c_wchar_p
+    cfg = ctypes.windll.cfgmgr32
+    is_edge = 'edge' in ep_name.lower()
+    try:
+        dev_id = dev.GetId()
+    except Exception:
+        return (None, is_edge)
+    inst_id = f'SWD\\MMDEVAPI\\{dev_id}'
+    chain = [inst_id]
+    dn = c_uint32()
+    if cfg.CM_Locate_DevNodeW(byref(dn), c_wchar_p(inst_id), 0) == 0:
+        for _ in range(12):
+            par = c_uint32()
+            if cfg.CM_Get_Parent(byref(par), dn, 0) != 0:
+                break
+            buf = create_unicode_buffer(512)
+            if cfg.CM_Get_Device_IDW(par, buf, 512, 0) != 0:
+                break
+            chain.append(buf.value)
+            dn = par
+    up = [s.upper() for s in chain]
+    is_virtual = _classify_audio_parent(up)
+    is_edge = is_edge or any('PID_0DF2' in s for s in up)
+    return (is_virtual, is_edge)
+
+
+def _enumerate_pad_outputs():
     from pad_speaker import render_endpoints
     flags = {}
-    cfg = ctypes.windll.cfgmgr32
     for ep_name, dev in render_endpoints():
         if 'DualSense' not in ep_name:
             continue
         if ep_name in flags:
             flags[ep_name] = (None, False)  # 同名端点无法安全区分
             continue
-        flags[ep_name] = (None, 'edge' in ep_name.lower())
-        try:
-            dev_id = dev.GetId()
-        except Exception:
-            continue
-        inst_id = f'SWD\\MMDEVAPI\\{dev_id}'
-        chain = [inst_id]
-        dn = c_uint32()
-        if cfg.CM_Locate_DevNodeW(byref(dn), c_wchar_p(inst_id), 0) == 0:
-            for _ in range(12):
-                par = c_uint32()
-                if cfg.CM_Get_Parent(byref(par), dn, 0) != 0:
-                    break
-                buf = create_unicode_buffer(512)
-                if cfg.CM_Get_Device_IDW(par, buf, 512, 0) != 0:
-                    break
-                chain.append(buf.value)
-                dn = par
-        up = [s.upper() for s in chain]
-        is_virtual = _classify_audio_parent(up)
-        is_edge = ('edge' in ep_name.lower()) or any('PID_0DF2' in s for s in up)
-        flags[ep_name] = (is_virtual, is_edge)
+        flags[ep_name] = _endpoint_flags(dev, ep_name)
     return flags
 
 

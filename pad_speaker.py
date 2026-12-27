@@ -74,6 +74,8 @@ class IMMDeviceEnumerator(IUnknown):
     _methods_ = [
         COMMETHOD([], HRESULT, 'EnumAudioEndpoints', (['in'], ctypes.c_int), (['in'], W.DWORD),
                   (['out'], POINTER(POINTER(IMMDeviceCollection)))),
+        COMMETHOD([], HRESULT, 'GetDefaultAudioEndpoint', (['in'], ctypes.c_int), (['in'], ctypes.c_int),
+                  (['out'], POINTER(POINTER(IMMDevice)))),
     ]
 
 
@@ -86,9 +88,9 @@ def _friendly(dev):
     return name
 
 
-def render_endpoints():
+def render_endpoints(enumerator=None):
     """[(friendly name, IMMDevice)] of active render endpoints (call with COM initialised)."""
-    en = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_ALL)
+    en = enumerator or comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_ALL)
     col = en.EnumAudioEndpoints(0, 1)                 # eRender, DEVICE_STATE_ACTIVE
     out = []
     for i in range(col.GetCount()):
@@ -236,6 +238,68 @@ class SpeakerClip:
         if self.wav is not None:
             wav, self.wav = self.wav, None
             wav.close()
+
+
+def _default_render_info(enumerator):
+    """返回系统默认输出设备（eConsole / eMultimedia）的 (ids, names) 集合。"""
+    ids, names = set(), set()
+    for role in (0, 1):  # eConsole, eMultimedia
+        try:
+            dev = enumerator.GetDefaultAudioEndpoint(0, role)
+        except Exception:
+            continue
+        try:
+            dev_id = dev.GetId()
+            if dev_id:
+                ids.add(dev_id)
+        except Exception:
+            pass
+        try:
+            name = _friendly(dev)
+            if name:
+                names.add(name)
+        except Exception:
+            pass
+    return ids, names
+
+
+def _real_pad_playing(exe, real_name):
+    # 在释放 COM 前离开此作用域，避免设备接口跨线程或跨初始化周期存活。
+    from audio_sessions import playing
+    from ds_audio import _endpoint_flags
+    en = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_ALL)
+    default_ids, default_names = _default_render_info(en)
+    if real_name in default_names:
+        return False
+    matches = [dev for name, dev in render_endpoints(en) if name == real_name]
+    if len(matches) != 1:
+        return False
+    dev = matches[0]
+    if default_ids:
+        try:
+            if dev.GetId() in default_ids:
+                return False
+        except Exception:
+            pass
+    if _endpoint_flags(dev, real_name)[0] is not False:
+        return False
+    return any(
+        peak > 0.01 and process.casefold() == exe.casefold()
+        for peak, _, process in playing(dev))
+
+
+def game_on_real_pad(exe, real_name):
+    """在独立工作线程探测真手柄的活动音频会话，设备切换失败时按无声处理。"""
+    try:
+        comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+        try:
+            return _real_pad_playing(exe, real_name)
+        except Exception:
+            return False
+        finally:
+            comtypes.CoUninitialize()
+    except Exception:
+        return False
 
 
 def game_on_pad(exe):

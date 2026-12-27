@@ -574,7 +574,7 @@ class WWVision:
         press = self.last_press[SIDE_OF[k]]
         if press > self.last_cast[k] and 0 <= now - press <= CAST_WINDOW:
             self.last_cast[k] = press
-            if k == 'liberation' and self.cfg.get('ww_freeze_compensation'):
+            if k == 'liberation' and self.skill_icons and self.cfg.get('ww_freeze_compensation'):
                 self.freeze.cast(now)
             self.events.append(('ww', k, 'cast'))
 
@@ -608,7 +608,7 @@ class WWVision:
             self.blank_frame = False
         self.visual_menu = False
         hidden = False
-        if frame is not None and (self.menu_guard or self.cfg.get('ww_freeze_compensation')):
+        if frame is not None and (self.menu_guard or (self.skill_icons and self.cfg.get('ww_freeze_compensation'))):
             hidden = self._hidden(frame)
             if self.menu_guard and self.freeze.start is None and now > self.freeze.candidate:
                 self.visual_menu = hidden and self.frame is not None
@@ -678,7 +678,7 @@ class WWVision:
                 self.last_press.update(L=-9.0, R=-9.0)
                 self.frames += 1
                 return
-        if self.cfg.get('ww_freeze_compensation') and self._frozen(frame, now, hidden):
+        if self.skill_icons and self.cfg.get('ww_freeze_compensation') and self._frozen(frame, now, hidden):
             self.prev_in.update(L=l2, R=r2)
             self.frames += 1
             return

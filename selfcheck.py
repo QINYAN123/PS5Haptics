@@ -23,7 +23,7 @@ CFG_KEYS = ('scene', 'mode', 'fusion', 'trigger_mode', 'grip_profile', 'trigger_
             'speaker_suppress_music', 'input_edge_trace', 'ww_window_guard', 'ww_menu_guard', 'ww_renodx_auto', 'ww_hdr_drop_recovery',
             'ww_capture_backend', 'ww_hdr_mode', 'ww_hdr_ui_nits', 'ww_concerto_fx',
             'ww_combat_detection', 'ww_boss_fx', 'ww_freeze_compensation', 'ww_lightbar_hint',
-            'speaker_mode', 'speaker_eq', 'speaker_volume', 'speaker_gain', 'speaker_output', 'capture', 'voice_gate', 'skip_center', 'pbz_fx', 'ww_fx', 'ww_vision',
+            'speaker_mode', 'speaker_eq', 'speaker_volume', 'speaker_gain', 'speaker_output', 'capture', 'voice_gate', 'skip_center', 'ww_defaults_ver', 'ww_skill_icons', 'ww_click_gate', 'ww_enabled', 'ww_bike_swap', 'ww_bike_audio', 'ww_fx', 'ww_vision',
             'grip_left_gain', 'grip_right_gain', 'trigger_left_gain', 'trigger_right_gain', 'swap_grips', 'volume_comp', 'foreground_exe',
             'trig_preset_L', 'trig_start_L', 'trig_strength_L', 'trig_end_L', 'trig_freq_L',
             'trig_preset_R', 'trig_start_R', 'trig_strength_R', 'trig_end_R', 'trig_freq_R',
@@ -165,7 +165,7 @@ def _ww(out, problems):
     if errs:
         out.append('  截图失败：' + errs[0][:200])
     if unk > n * 0.6:
-        problems.append('鸣潮技能栏大多读不到：确认游戏是 16:9 全屏或无边框、在主显示器、界面大小为默认。')
+        problems.append('鸣潮技能栏大多读不到：确认游戏是 16:9 无边框窗口、在主显示器、界面大小为默认。')
 
 
 def vision_summary(stats):
@@ -178,6 +178,8 @@ def vision_summary(stats):
         f"98 nits 降级={status.get('recovery98', False)}  降级原因={status.get('degraded_reason') or '-'}",
         f"窗口绑定={status.get('bound', False)}  generation={status.get('generation', 0)} "
         f"场景={status.get('scene', 'INACTIVE')}  ASB 版本={stats.get('asb_version') or '-'}",
+        f"鸣潮 4.0 扳机来源（左、右）={stats.get('ww_trig_source', ('off', 'off'))}  "
+        f"原生音频触感={stats.get('ww_native_haptics') or '-'}",
         '分层输入跟踪 ' + (trace.format_summary() if trace is not None else '未启用'),
     ]
 

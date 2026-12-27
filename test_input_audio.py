@@ -197,15 +197,6 @@ class UITransitions(unittest.TestCase):
         root.after.call_args.args[1]()
         root.destroy.assert_called_once()
 
-    def test_pbz_worker_only_returns_search_result(self):
-        from ui_scifi import _find_pbz_log
-        results = queue.SimpleQueue()
-        with patch('sysfix.find_pbz_log_dir', return_value=Path('logs')):
-            worker = threading.Thread(target=_find_pbz_log, args=(results, True))
-            worker.start()
-            worker.join(1)
-        self.assertEqual(results.get_nowait(), (Path('logs'), True))
-
 
 class HostRecovery(unittest.TestCase):
     def test_port_timeout_or_cancel_terminates_only_spawned_host(self):
@@ -301,7 +292,7 @@ class HostRecovery(unittest.TestCase):
         for failure in ('eof', 'timeout', 'broken'):
             with self.subTest(failure=failure), TemporaryDirectory() as tmp:
                 logs = []
-                runner = app.Runner(dict(app.DEFAULTS, speaker_mode='关闭', ww_fx=False, pbz_fx=False,
+                runner = app.Runner(dict(app.DEFAULTS, speaker_mode='关闭', ww_fx=False,
                                          ww_vision=False, voice_gate=False), logs.append)
                 host = xds.VirtualDualSense()
                 host.sock = Mock()

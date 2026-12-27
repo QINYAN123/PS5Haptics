@@ -38,27 +38,53 @@ CONFIG = ROOT / 'config.json'
 NATIVE_SPK_BASE = 2.5
 DEFAULTS = {'grip_profile': '均衡', 'trigger_profile': '均衡冲击', 'grip_gain': 1.0, 'trigger_gain': 1.0,
             'skip_center': True, 'foreground_exe': '', 'source_hint': '',
-            'mode': '原生透传', 'fusion': '叠加', 'trigger_mode': '自动', 'rumble_gain': 1.0, 'speaker_mode': '特殊事件', 'speaker_eq': '原味', 'speaker_volume': 0.8, 'speaker_gain': 1.5, 'haptic_style': '游戏', 'pbz_fx': True, 'ww_fx': True, 'ww_enabled': True,
+            'mode': '原生透传', 'fusion': '叠加', 'trigger_mode': '自动', 'rumble_gain': 1.0, 'speaker_mode': '特殊事件', 'speaker_eq': '原味', 'speaker_volume': 0.8, 'speaker_gain': 1.5, 'haptic_style': '游戏', 'ww_defaults_ver': 2, 'ww_fx': True, 'ww_enabled': True,
             'cinema_rumble': 1.0, 'cinema_kick': 1.0, 'cinema_trigger': 1.0, 'music_kick': 1.0, 'music_tick': 1.0, 'music_trigger': 1.0, 'record_native': False, 'event_fx': True,
             'trigger_press_gate': True, 'ps_screenshot': False, 'ps_screenshot_mode': SHOT_DEFAULT_MODE, 'pad_layout': '自动识别',
             **trigger_presets.scene_defaults(), 'user_games': [],
             'speaker_suppress_music': False, 'input_edge_trace': False, 'ww_window_guard': True,
             'ww_menu_guard': True, 'ww_renodx_auto': True, 'ww_hdr_drop_recovery': True,
             'ww_capture_backend': 'auto', 'ww_hdr_mode': 'auto', 'ww_hdr_ui_nits': 0,
-            'ww_concerto_fx': False, 'ww_combat_detection': False, 'ww_boss_fx': False,
-            'ww_freeze_compensation': False, 'ww_lightbar_hint': False,
-            'ww_vision': True, 'ww_skill_icons': False, 'ww_skill_shadow': False, 'ww_click_gate': True, 'ww_bike_swap': True, 'ww_bike_audio': True, 'game_profiles': True, 'capture': '自动', 'speaker_scene': True, 'pbz_log_dir': ''}
+            'ww_concerto_fx': True, 'ww_combat_detection': True, 'ww_boss_fx': True,
+            'ww_freeze_compensation': True, 'ww_lightbar_hint': True,
+            'ww_vision': True, 'ww_skill_icons': True, 'ww_skill_shadow': False, 'ww_click_gate': True, 'ww_bike_swap': True, 'ww_bike_audio': True, 'game_profiles': True, 'capture': '自动', 'speaker_scene': True}
 
 
 WW_EXE = 'client-win64-shipping.exe'
-PBZ_EXE = 'pbz.exe'
-# 影之刃零 stuck-vibration guard (reported after some moves, e.g. 少主剑 R1+△): in this game every trigger vibration
-# the game sends is momentary and long coil rumbles (ship, slides) come with a stream of game events; so a trigger
-# vibration held for seconds, motor values frozen for seconds, or coil rumble with no game event for seconds is a
-# vibration the game may have forgotten to stop. Without event data, require a
-# sustained plateau in both channels before suppressing the native waveform.
+WW_ENHANCEMENTS = ('ww_skill_icons', 'ww_freeze_compensation', 'ww_concerto_fx',
+                   'ww_combat_detection', 'ww_boss_fx', 'ww_lightbar_hint')
+
+
+def migrate_config(cfg):
+    """在合并默认值前升级旧配置，保留后续手动调整。"""
+    version = cfg.get('ww_defaults_ver')
+    if not isinstance(version, int) or isinstance(version, bool) or version < 2:
+        cfg.update(dict.fromkeys(WW_ENHANCEMENTS, True), ww_defaults_ver=2)
+    cfg.pop('pbz_fx', None)
+    cfg.pop('pbz_log_dir', None)
+    return cfg
+
+
+def load_config(path=CONFIG):
+    try:
+        raw = json.loads(path.read_text('utf-8-sig'))
+        if not isinstance(raw, dict):
+            return dict(DEFAULTS)
+    except (OSError, ValueError):
+        return dict(DEFAULTS)
+    cfg = migrate_config(raw.copy())
+    if cfg != raw:
+        tmp = path.with_suffix('.json.migrating')
+        try:
+            tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), 'utf-8')
+            tmp.replace(path)
+        except OSError:
+            pass
+    return {**DEFAULTS, **cfg}
+
+
+# 持续不变的原生震动可能来自游戏漏发的停止指令。
 STUCK_TRIGGER_S, STUCK_MOTOR_S, STUCK_WAVE_S, QUIET_EVENTS_S = 3.0, 5.0, 6.0, 4.0
-PBZ_STUCK_MOTOR_S = 2.5
 WAVE_WINDOW_SAMPLES = RATE // 10
 
 
@@ -326,15 +352,141 @@ def stabilize_native_trigger(eff, last_phys, pressed, press_gate=True):
     return eff
 
 
-def speaker_route(mode, pure, adapted, native_speaking, direct_speaking):
+def off(effect):
+    return effect is None or effect[0] in (0, 5)
+
+
+def resolve_native_triggers(mode, game, stable, mapping, side_off, ours,
+                            control=None, ov=(None, None), ready_gates=None,
+                            game_trig=False, caps_has_trigger=False, bike_mode='other',
+                            bike_right=None, dive=None, ww=True):
+    """game、stable、ov 已按实体侧排列。control 和限位使用游戏逻辑侧。"""
+    gates = dict.fromkeys('LR')
+    logical = mapping.trigger_effects('L', 'R')
+    controls = mapping.trigger_effects(*control) if control else (None, None)
+    bike = bike_mode in ('air', 'boost')
+    game_trig = game_trig or not (off(game[0]) and off(game[1]))
+    fallback = mode == '叠加' or (mode == '自动' and not (game_trig or caps_has_trigger))
+    effects, sources = [], []
+    for i, side in enumerate(logical):
+        effect, source = None, 'off'
+        if mode == '纯用游戏':
+            effect, source = stable[i], 'native'
+        elif mode != '关闭' and not side_off[i]:
+            if bike and i == 1:
+                effect, source = bike_right, 'bike'
+            elif not off(game[i]) and (ww or mode != '替换'):
+                effect, source = stable[i], 'native'
+            elif bike:
+                if bike_mode == 'air' and 'L2' not in mapping.bindings:
+                    effect, source = dive, 'bike'
+            else:
+                enhance = controls[i] if not off(controls[i]) else ov[i]
+                if not off(enhance):
+                    effect, source = enhance, 'enhance'
+                    if (off(game[i]) and side and ready_gates
+                            and effect == STATE_TRIGGERS[side][1]):
+                        gates[side] = ready_gates.get(side)
+                elif fallback or (mode == '替换' and not ww):
+                    effect, source = ours(i), 'audio'
+                elif not ww and mode == '自动' and (game_trig or caps_has_trigger) and not off(stable[i]):
+                    effect, source = stable[i], 'native'
+        effects.append(effect if effect is not None else effect_off())
+        sources.append('off' if off(effect) else source)
+    return tuple(effects), gates, tuple(sources)
+
+
+def resolve_overlay_triggers(control_triggers, mapping, side_off):
+    """非原生模式下按实体侧掩码下发控制侧扳机阻力。"""
+    effects = mapping.trigger_effects(*control_triggers, off=effect_off())
+    return tuple(effect_off() if side_off[i] else eff for i, eff in enumerate(effects))
+
+
+def stuck_guard_target(native, fg, bike_mode):
+    """StuckGuard 仅保护鸣潮非摩托状态，避免误伤其他原生游戏的持续震动。"""
+    return WW_EXE if (native and fg == WW_EXE and bike_mode == 'other') else None
+
+
+def transition_gate_state(vpad, gates, current_bypass, new_bypass, set_bypass):
+    """按 收紧 bypass -> 替换 gate -> 扩大 bypass 顺序更新，避免漏拦新按压。"""
+    tightened = tuple(s for s in current_bypass if s in new_bypass)
+    set_bypass(tightened)
+    vpad.gate = dict(gates)
+    set_bypass(new_bypass)
+
+
+def release_native_gates(vpad, bypass):
+    """在输入线程撤销本次按压锁存的阈值，原生接管时立即恢复模拟行程。"""
+    for side in bypass:
+        vpad._gate_pull[side] = None
+
+
+def duck_ww_audio(left, right, gain, direct, fusion):
+    """每个音频块平滑调节声音触感，原生波形与事件在此后混入。"""
+    target = 0.45 if direct and FUSION_ALIAS.get(fusion, fusion) != '纯用游戏' else 1.0
+    gain += (target - gain) * 0.06
+    if abs(gain - target) < 0.0001:
+        gain = target
+    if gain == 1.0:
+        return left, right, gain
+    return left * gain, right * gain, gain
+
+
+def mix_event(left, right, rendered, fusion):
+    """在声音层避让和原生波形融合之后，以原始振幅叠加事件。"""
+    if FUSION_ALIAS.get(fusion, fusion) == '纯用游戏':
+        return left, right
+    return (np.clip(left + rendered[0], -1, 1).astype(np.float32),
+            np.clip(right + rendered[1], -1, 1).astype(np.float32))
+
+
+class RealPadProbe:
+    """仅由音频线程更新状态。切换前台或端点后丢弃旧探测结果。"""
+    def __init__(self):
+        self.endpoint = None
+        self.next_check = 0.0
+        self.busy = self.direct = False
+        self.results = queue.SimpleQueue()
+        self.generation = 0
+
+    def _work(self, generation, name):
+        result = False
+        try:
+            from pad_speaker import game_on_real_pad
+            result = game_on_real_pad(WW_EXE, name)
+        except Exception:
+            pass
+        finally:
+            self.results.put((generation, result))
+
+    def update(self, now, name):
+        if name != self.endpoint:
+            self.endpoint = name
+            self.generation += 1
+            self.direct = False
+            self.next_check = now
+        if self.busy and not self.results.empty():
+            generation, result = self.results.get_nowait()
+            self.busy = False
+            if generation == self.generation:
+                self.direct = result
+        if name and not self.busy and now >= self.next_check:
+            self.next_check = now + 1.5
+            self.busy = True
+            try:
+                threading.Thread(target=self._work, args=(self.generation, name), daemon=True).start()
+            except RuntimeError:
+                self.busy = self.direct = False
+        return self.direct
+
+
+def speaker_route(mode, pure, native_speaking, direct_speaking):
     if mode != '特殊事件':
         return mode
     if native_speaking:
         return '游戏原生'
     if direct_speaking:
         return '游戏接管'
-    if adapted:
-        return mode
     return '静默' if pure else '全部游戏声'
 
 
@@ -409,6 +561,7 @@ class _MappedInput:
 
 class Runner:
     def __init__(self, cfg, log):
+        migrate_config(cfg)
         self.base = cfg; self.profile = None   # base: the UI's settings; cfg: base + the foreground game's own settings
         self.timeline = collections.deque(maxlen=600)   # haptic sources, 10 per second, for the self-check report
         self.cfg = self.effective(''); self.log = log; self.stop_ev = threading.Event(); self.q = queue.Queue(maxsize=400)   # ~2 s of blocks: the lag control drains it, nothing is dropped
@@ -423,6 +576,7 @@ class Runner:
         self.proc = None
         self.capture = capture_request(self.cfg)
         self.stats = {'level': 0.0, 'trigger': (0.0, 0.0), 'active': False, 'source': '', 'late': 0, 'rumble': (0.0, 0.0), 'vpad': None, 'takeover': False, 'native_trig': (False, False)}
+        self.stats.update(ww_trig_source=('off', 'off'), ww_native_haptics='')
 
     def profile_for(self, exe):
         """The person's own game card with its own settings for this exe (游戏 scene only)."""
@@ -475,7 +629,7 @@ class Runner:
 
     def _vision_outputs(self, native, trace):
         recording = trace is not None if native else self.cfg.get('record_native', False)
-        shadow = self.cfg.get('ww_skill_icons', False) and self.cfg.get('ww_skill_shadow', False)
+        shadow = self.cfg.get('ww_skill_icons', True) and self.cfg.get('ww_skill_shadow', False)
         shots = self.cfg.get('ww_shots', recording)
         return recording or shadow, (ROOT / 'traces' / 'ww-shots' if shots else None)
 
@@ -522,7 +676,7 @@ class Runner:
         return self.capture[0] in ('game', 'pinned')
 
     def _capture_request(self):
-        games = (*GAME_PROFILES, PBZ_EXE, self.cfg.get('foreground_exe', '').strip().lower(), *self.user_exes())
+        games = (*GAME_PROFILES, self.cfg.get('foreground_exe', '').strip().lower(), *self.user_exes())
         return capture_request(self.cfg, games)
 
     def _foreground_game(self, known):
@@ -746,6 +900,12 @@ class Runner:
                     vpad.open()
                 hid.on_path_change = iso.rebind
                 self.pad_filter = InputFilter(self.cfg.get('stick_dz_l', 0.0), self.cfg.get('stick_dz_r', 0.0), self.cfg.get('gyro_bias') or (0, 0, 0))
+                gate_bypass = ()
+
+                def set_gate_bypass(val):
+                    nonlocal gate_bypass
+                    gate_bypass = val
+
                 def forward_input(report):
                     nonlocal logical_report, last_phys_report
                     last_phys_report = report
@@ -759,6 +919,8 @@ class Runner:
                     if current is not None:
                         current.notify_input(logical_report)
                     before = vpad.trigger_press_times if native and current is not None else None
+                    if native and gate_bypass:
+                        release_native_gates(vpad, gate_bypass)
                     if trace_inputs:
                         vpad.forward(logical_report, raw_report=last_phys_report)
                     else:
@@ -778,6 +940,10 @@ class Runner:
             eng = HapticEngine(self.cfg['grip_profile'], self.cfg['trigger_profile'], self.cfg['grip_gain'], self.cfg['trigger_gain'],
                                self.cfg.get('haptic_style', '游戏'), groove_gains(self.cfg))
             ep_gain = 1.0; source_endpoint = False; pad_session_check = 0.0; game_speaker_active = False; pad_probe_busy = False; fg_since = time.monotonic(); last_game_trig = (None, None); trig_released = False
+            real_probe = RealPadProbe()
+            virtual_until = 0.0
+            pad_gain = 1.0
+            direct_logged = False
             def _probe_pad_speaker(exe_name):
                 nonlocal game_speaker_active, pad_probe_busy
                 try:
@@ -798,23 +964,12 @@ class Runner:
             fusion = self.cfg.get('fusion', '叠加'); rgain = self.cfg.get('rumble_gain', 1.0)
             fxcfg = None
             hints = any(hint_enabled(self.cfg, k) for k in HINT_RULES)
-            if hints or self.cfg.get('pbz_fx', True) or self.cfg.get('ww_fx', True) or self.cfg.get('ww_vision', True):   # vision drives triggers through fx
+            if hints or self.cfg.get('ww_fx', True) or self.cfg.get('ww_vision', True):
                 fxcfg = load_event_fx(ROOT)
                 for key in ('ww_concerto_fx', 'ww_combat_detection', 'ww_boss_fx'):
-                    fxcfg[key] = self.cfg.get(key, False)
-                if not self.cfg.get('pbz_fx', True):
-                    fxcfg['rules'] = []                               # 影之刃零 module off
+                    fxcfg[key] = self.cfg.get(key, DEFAULTS[key])
                 if not self.cfg.get('ww_fx', True):
-                    fxcfg['ww_rules'] = []                            # 鸣潮 event cues off (screen triggers stay)
-                if self.cfg.get('pbz_log_dir'):                       # chosen in the UI
-                    fxcfg['log_dir'] = self.cfg['pbz_log_dir']
-                elif not pathlib.Path(fxcfg.get('log_dir', '')).parent.exists():   # default path not on this PC
-                    try:
-                        from sysfix import find_pbz_log_dir
-                        found = find_pbz_log_dir()
-                        if found: fxcfg['log_dir'] = str(found)
-                    except Exception:
-                        pass
+                    fxcfg['ww_rules'] = []  # 停用技能事件，保留画面识别扳机。
                 if not fxcfg.get('enabled', True):
                     fxcfg = None
             base_rgain = rgain; duck = 0.5; prof = None; fg = ''
@@ -863,7 +1018,7 @@ class Runner:
             suppress_background = self.start_cfg['voice_gate']
             self.stats['voice_gate'] = suppress_background
             release_retry = 0.0
-            poll_log = False; fx_game = None
+            fx_game = None
 
             def ours(i):                          # this side's own effect: a trigger-feel preset, else follow the sound
                 if static[i] is not None:
@@ -1043,6 +1198,7 @@ class Runner:
                     fg_check = now; hwnd = foreground_window(); new_fg = foreground_exe(hwnd)
                     if new_fg != fg:
                         fg_since = now
+                        virtual_until = 0.0
                         stuck.reset_wave()
                         game_speaker_active = False
                         pad_session_check = 0.0
@@ -1063,14 +1219,12 @@ class Runner:
                             self.log(f'「{g_name}」的连接方式和当前不同：先打开游戏，再停止并重新启动本软件后生效。')
                     self.cfg['mode'] = mode
                     if fxcfg is not None:
-                        poll_log = (fg == PBZ_EXE and bool(fxcfg.get('rules'))
-                                    and self.cfg.get('pbz_fx', True) and self.cfg.get('event_fx', True))
                         ww_active = (fg == WW_EXE and self.cfg.get('ww_enabled', True)
                                      and (hints or self.cfg.get('ww_fx', True) or self.cfg.get('ww_vision', True)))
-                        if fx is not None and (fg != fx_game or not (poll_log or ww_active)):
+                        if fx is not None and (fg != fx_game or not ww_active):
                             fx.tail.close()
                             fx = None
-                        if fx is None and (poll_log or ww_active):
+                        if fx is None and ww_active:
                             fx = EventFX(fxcfg)
                         fx_game = fg
                     if self.cfg.get('volume_comp'):             # lowering the system volume should not weaken the haptics
@@ -1119,8 +1273,7 @@ class Runner:
                     elif self._tap_pending:
                         trace = self._sync_native(real_out, spk_mode, native)
                     # 全部游戏声: the whole mix, even over a game's own pad-speaker sound.
-                    # 特殊事件: a game that drives the pad speaker itself keeps it; 影之刃零 keeps its event tuning;
-                    # games that don't use the pad speaker play the whole mix.
+                    # 特殊事件优先播放游戏原生扬声器声音。
                     # grips on 纯用游戏 + 特殊事件 = nothing of ours at all: no event tuning, no whole mix as a fallback
                     if (spk_mode == '特殊事件' and not takeover and fg not in NOT_GAMES
                             and now - pad_session_check >= 1.0 and not pad_probe_busy):
@@ -1157,7 +1310,7 @@ class Runner:
                         self.stats['profile'] = prof['name'] if prof else ''
                     skills = bool(self.cfg.get('ww_vision', True) and fx is not None)
                     observe_ww = skills or hints or self.cfg.get('ww_combat_detection') or (native and self.cfg.get('scene', '游戏') == '游戏')
-                    skill_icons = self.cfg.get('ww_skill_icons', False)
+                    skill_icons = self.cfg.get('ww_skill_icons', True)
                     record_vision, sd = self._vision_outputs(native, trace)
                     menu_guard = self.cfg.get('ww_menu_guard', True)
                     new_vision_key = (hwnd, skills, skill_icons, record_vision, sd, menu_guard) if prof and prof.get('vision') and observe_ww else None
@@ -1206,6 +1359,10 @@ class Runner:
                                 self.stats['ww'] = ({}, 0, reason, dict(bound=False, degraded_reason=reason))
                                 self.log('画面识别不可用：' + reason)
                 press = hid.poll_input(observe_input if not takeover else None)
+                ww_direct_pad_audio = real_probe.update(now, real_out if native and fg == WW_EXE else None)
+                if ww_direct_pad_audio and not direct_logged and FUSION_ALIAS.get(fusion, fusion) != '纯用游戏':
+                    self.log('检测到鸣潮 4.0 原生音频触感正在直连真手柄，已自动柔和避让声音触感层防止叠加发闷')
+                    direct_logged = True
                 self.stats['battery'] = hid.battery
                 new_bike_mode = bike_context() if vision is not None else 'other'
                 if new_bike_mode != bike_mode:
@@ -1219,7 +1376,7 @@ class Runner:
                         self.log('科考摩托 R1/R2 已恢复')
                     bike_mode = new_bike_mode
                 self.stats['ww_bike'] = bike_mode
-                new_guard_game = fg if fg == PBZ_EXE or (fg == WW_EXE and bike_mode == 'other') else None
+                new_guard_game = stuck_guard_target(native, fg, bike_mode)
                 if new_guard_game != guard_game:
                     stuck.reset()
                     guard_game = new_guard_game
@@ -1233,6 +1390,7 @@ class Runner:
                         else:
                             boost.reset()
 
+                ready_gates = {}
                 control_triggers = None
                 if vision is not None and vision.thread is not None and not vision.thread.is_alive():
                     if vision.error:
@@ -1277,29 +1435,18 @@ class Runner:
                         elif restoring:
                             light.clear_restore()
                 if vision is not None and vision.skills and fx is not None:
-                    trig_off_mode = self.cfg.get('trigger_mode', '自动') == '关闭'
                     for side, (skill, eff, gate) in STATE_TRIGGERS.items():
-                        side_disabled = trig_off_mode or self.cfg.get(trigger_presets.preset_key(side)) == trigger_presets.OFF
-                        on = bool(st.get(skill)) and not side_disabled
+                        on = bool(st.get(skill))
                         fx.set_state_trigger(side, eff if on else None)
-                        if native and vpad is not None:            # game sees the press only past the click
-                            vpad.gate[side] = self.cfg.get('ww_gate_' + side, gate) if on and self.cfg.get('ww_click_gate', True) and self.cfg.get('trigger_mode') != '纯用游戏' else None
-                    if vision.skills and not vision.skill_icons and bike_mode in ('other', 'unknown'):
-                        control_triggers = tuple(
-                            STATE_TRIGGERS[side][1]
-                            if st.get(STATE_TRIGGERS[side][0]) and not trig_off_mode and self.cfg.get(trigger_presets.preset_key(side)) != trigger_presets.OFF
-                            else effect_off()
-                            for side in ('L', 'R')
-                        )
-                if poll_log:
-                    for name in fx.poll():
-                        self.stats['fx_last'] = name
+                        if on and self.cfg.get('ww_click_gate', True):
+                            ready_gates[side] = self.cfg.get('ww_gate_' + side, gate)
+                    if not vision.skill_icons and bike_mode in ('other', 'unknown'):
+                        control_triggers = tuple(fx.state_trig[side] or effect_off() for side in 'LR')
                 pure = FUSION_ALIAS.get(fusion, fusion) == '纯用游戏' and spk_mode == '特殊事件'
-                adapted = fg == PBZ_EXE and self.cfg.get('pbz_fx', True) and not pure
                 pad_tap = self.pad_tap
-                native_speaking = spk_mode == '特殊事件' and pad_tap is not None and (pad_tap.sounding(2.0) or (adapted and bool(pad_tap.last_sound)))
-                spk_eff = speaker_route(spk_mode, pure, adapted, native_speaking,
-                                        not takeover and fg not in NOT_GAMES and game_speaker_active)
+                native_speaking = spk_mode == '特殊事件' and pad_tap is not None and pad_tap.sounding(2.0)
+                spk_eff = speaker_route(spk_mode, pure, native_speaking,
+                                        ww_direct_pad_audio or (not takeover and fg not in NOT_GAMES and game_speaker_active))
                 if spk_eff != last_spk_eff:
                     last_spk_eff = spk_eff
                     spk_fade_in = True
@@ -1368,14 +1515,16 @@ class Runner:
                     self.stats['voice_closed'] = vg < 0.15
                     if vg < 0.999:
                         wl = wl * vg; wr = wr * vg; trig = (trig[0] * vg, trig[1] * vg)
+                    wl, wr, pad_gain = duck_ww_audio(wl, wr, pad_gain, ww_direct_pad_audio, fusion)
                     tl_snd_l, tl_snd_r = wl, wr
                     if native:
                         (rleft, rright), _, color = vpad.feedback()
                         if guard_game is not None:
-                            timeout = PBZ_STUCK_MOTOR_S if guard_game == PBZ_EXE else STUCK_MOTOR_S
-                            rleft, rright = stuck.motors(rleft, rright, now, timeout)
+                            rleft, rright = stuck.motors(rleft, rright, now)
                         large, small = rleft / 255, rright / 255
                         nl, nr = vpad.wave.pull(HOP)                  # game's own voice-coil waveform
+                        if fg == WW_EXE and (np.any(nl) or np.any(nr)):
+                            virtual_until = now + 1.5
                         if guard_game is not None and stuck.wave(
                                 nl, nr, fx.last_event if fx is not None else 0.0, time.monotonic()):
                             nl = _z_hop32; nr = _z_hop32
@@ -1410,8 +1559,6 @@ class Runner:
                             except Exception: pass
                     elif takeover:
                         large, small, color = vpad.rumble()
-                        if guard_game == PBZ_EXE:
-                            large, small = stuck.motors(large, small, now, PBZ_STUCK_MOTOR_S)
                         tl_acc['mot'] = max(tl_acc['mot'], large, small)
                         if large or small or rum_tail > 0:
                             rum_tail = 12 if (large or small) else rum_tail - 1
@@ -1426,8 +1573,7 @@ class Runner:
                     if rendered is not None:
                         fl, fr = rendered
                         tl_acc['fx'] = max(tl_acc['fx'], float(np.max(np.abs(fl))), float(np.max(np.abs(fr))))
-                        if FUSION_ALIAS.get(fusion, fusion) != '纯用游戏':
-                            wl = np.clip(wl + fl, -1, 1).astype(np.float32); wr = np.clip(wr + fr, -1, 1).astype(np.float32)
+                        wl, wr = mix_event(wl, wr, rendered, fusion)
                     for group, side, kind, pressed in hid.buttons.drain():    # always drained: enabling never replays old presses
                         if active and self.cfg.get(CONTROL_HAPTICS[group]):
                             clicks.add(side, kind, pressed)
@@ -1486,6 +1632,8 @@ class Runner:
                     gpk_l = max(gpk_l, float(np.max(np.abs(wl)))); gpk_r = max(gpk_r, float(np.max(np.abs(wr))))
                 if len(pend_l) > 4 * HOP:          # never build up latency
                     pend_l, pend_r = pend_l[-HOP:], pend_r[-HOP:]
+                self.stats['ww_native_haptics'] = ('virtual' if now < virtual_until else
+                                                    'direct' if ww_direct_pad_audio else '')
                 for i in (0, 1):
                     trig_pressed[i] = press[i] >= (0.02 if trig_pressed[i] else 0.05)
                 press_gate = bool(self.cfg.get('trigger_press_gate', True))
@@ -1521,61 +1669,57 @@ class Runner:
                     if trace is not None and (game_l, game_r) != trace_trig:
                         trace_trig = (game_l, game_r)
                         trace.write(f"{int(time.time() * 1000)}\ttrigger\t{game_l.hex() if game_l else '-'}\t{game_r.hex() if game_r else '-'}\n")
-                    off = lambda e: e is None or e[0] in (0x00, 0x05)
                     game_trig = not (off(game_l) and off(game_r))
                     # a fresh command while this program has been in front for a while: a background game's
                     # latched effect must not be blamed on the browser in front
                     same_proc = not (self.proc and self.proc.name and self.proc.name.casefold() != fg.casefold())
                     if (game_trig and (game_l, game_r) != last_game_trig and time.monotonic() - fg_since > 3.0
                             and same_proc and self.caps.note(fg, 'trigger') and trig_mode == '自动'):
-                        self.log(f'检测到 {fg} 自己在用自适应扳机，之后这款游戏不再叠加扳机震动')
+                        self.log(f'检测到 {fg} 自己在用自适应扳机，自动模式下暂停声音随动扳机')
                     last_game_trig = (game_l, game_r)
-                    game_l, game_r = mapped.mapping.trigger_effects(game_l, game_r)
+                    mapping = mapped.mapping
+                    game_l, game_r = mapping.trigger_effects(game_l, game_r)
+                sources = ('off', 'off')
                 if trig_mode == '关闭':
                     if native and vpad is not None:
-                        vpad.gate['L'] = vpad.gate['R'] = None
+                        transition_gate_state(vpad, dict.fromkeys('LR'), gate_bypass, ('L', 'R'), set_gate_bypass)
                     trig_active = [False, False]; trig_hold_until = [0.0, 0.0]; amp = None
                 elif native:
                     trig_released = False
                     stab_l = effect_off() if (side_off[0] and trig_mode != '纯用游戏') else stabilize_native_trigger(game_l, native_phys[0], trig_pressed[0], press_gate)
                     stab_r = effect_off() if (side_off[1] and trig_mode != '纯用游戏') else stabilize_native_trigger(game_r, native_phys[1], trig_pressed[1], press_gate)
                     native_phys = [stab_l, stab_r]
-                    if trig_mode == '纯用游戏':                       # ours is off: exactly what the game sends
-                        hid.set_triggers(stab_l, stab_r)
-                        last_trig = (-1, -1); amp = None
-                    elif control_triggers is not None:
-                        hid.set_triggers(*mapped.mapping.trigger_effects(*control_triggers, off=effect_off()))
-                        last_trig = (-1, -1); amp = None
-                    elif bike_mode != 'other':
-                        left = stab_l
-                        right = stab_r
-                        if bike_mode in ('air', 'boost'):
-                            # The game receives R1 from physical R2. Its R2 effect
-                            # belongs to the pitch action now on the physical shoulder.
-                            right_gain = self.cfg.get('trigger_gain', 1.0) * self.cfg.get('trigger_right_gain', 1.0)
-                            right = effect_off() if side_off[1] else boost.effect(vpad.bike_input.boost_pressed, now, right_gain)
-                            if bike_mode == 'air' and 'L2' not in mapped.mapping.bindings and off(game_l):
-                                gain = min(1.0, max(0.0, self.cfg.get('trigger_gain', 1.0) * self.cfg.get('trigger_left_gain', 1.0)))
-                                left = effect_off() if side_off[0] else (effect_zones(round(force * gain) for force in DIVE_EFFECT) if hid.l2 > 8 else effect_off())
-                        hid.set_triggers(left, right)
-                        last_trig = (-1, -1); amp = None
-                    elif trig_mode == '自动' and (game_trig or self.caps.has(fg, 'trigger')):
-                        # the game drives the triggers: pass its effects through untouched
-                        ov_l, ov_r = filter_ov(*mapped.mapping.trigger_effects(*fx.triggers())) if fx is not None else (None, None)
-                        hid.set_triggers(effect_off() if side_off[0] else (ov_l or stab_l),
-                                         effect_off() if side_off[1] else (ov_r or stab_r))
-                        last_trig = (-1, -1); amp = None
-                    elif trig_mode == '叠加' and game_trig:
-                        # a trigger runs one effect at a time: a side the game is using stays the game's, the other is ours
-                        ov_l, ov_r = filter_ov(*mapped.mapping.trigger_effects(*fx.triggers())) if fx is not None else (None, None)
-                        lf = effect_off() if side_off[0] else (ov_l or (stab_l if not off(game_l) else ours(0)))
-                        rf = effect_off() if side_off[1] else (ov_r or (stab_r if not off(game_r) else ours(1)))
-                        hid.set_triggers(lf, rf); last_trig = (-1, -1); amp = None
+                    bike_right = dive = None
+                    if bike_mode in ('air', 'boost') and trig_mode != '纯用游戏':
+                        gain = self.cfg.get('trigger_gain', 1.0)
+                        if not side_off[1]:
+                            bike_right = boost.effect(vpad.bike_input.boost_pressed, now,
+                                                      gain * self.cfg.get('trigger_right_gain', 1.0))
+                        if bike_mode == 'air' and 'L2' not in mapping.bindings and hid.l2 > 8:
+                            scale = min(1.0, max(0.0, gain * self.cfg.get('trigger_left_gain', 1.0)))
+                            dive = effect_zones(round(force * scale) for force in DIVE_EFFECT)
+                    ov = filter_ov(*mapping.trigger_effects(*fx.triggers())) if fx else (None, None)
+                    effects, gates, sources = resolve_native_triggers(
+                        trig_mode, (game_l, game_r), native_phys, mapping, side_off, ours,
+                        control_triggers, ov, ready_gates, game_trig, self.caps.has(fg, 'trigger'),
+                        bike_mode, bike_right, dive, fg == WW_EXE)
+                    native_phys = [native_phys[i] if sources[i] == 'native' else effect_off() for i in (0, 1)]
+                    if trig_mode == '纯用游戏' or not self.cfg.get('ww_click_gate', True):
+                        new_bypass = ('L', 'R')
+                    else:
+                        new_bypass = tuple(side for side, eff in zip('LR', last_game_trig)
+                                           if not off(eff) and gates[side] is None)
+                        if any(side_off):
+                            new_bypass += tuple(side for side, disabled in zip(mapping.trigger_effects('L', 'R'), side_off)
+                                                if side and disabled and gates[side] is None and side not in new_bypass)
+                    transition_gate_state(vpad, gates, gate_bypass, new_bypass, set_gate_bypass)
+                    hid.set_triggers(*effects)
+                    last_trig = (-1, -1); amp = None
                 elif trig_mode == '纯用游戏':
                     # no game commands reach us here; in overlay mode the game writes to the pad itself, so stay off it
                     amp = None
                 elif control_triggers is not None:
-                    hid.set_triggers(*mapped.mapping.trigger_effects(*control_triggers, off=effect_off()))
+                    hid.set_triggers(*resolve_overlay_triggers(control_triggers, mapped.mapping, side_off))
                     trig_released = False
                     last_trig = (-1, -1); amp = None
                 else:
@@ -1595,7 +1739,8 @@ class Runner:
                     self.timeline.append((round(time.time(), 1), *(round(tl_acc[k], 2) for k in TL_KEYS), self.stats.get('fx_last', ''),
                                           trigger_presets.effect_name(le), trigger_presets.effect_name(re_)))
                     tl_acc = dict.fromkeys(TL_KEYS, 0.0)
-                self.stats.update(level=eng.level, trigger=trig, grip=(gpk_l, gpk_r), speaker=spk_peak, xruns=out.xruns, press=(hid.l2 / 255, hid.r2 / 255), active=active, rumble=(large, small),
+                self.stats.update(ww_trig_source=sources if fg == WW_EXE else ('off', 'off'),
+                                  level=eng.level, trigger=trig, grip=(gpk_l, gpk_r), speaker=spk_peak, xruns=out.xruns, press=(hid.l2 / 255, hid.r2 / 255), active=active, rumble=(large, small),
                                   vpad=((vpad.frames['in'], vpad.frames[1] + vpad.frames[3]) if native else
                                         (vpad.updates, vpad.feedbacks)) if vpad else None,
                                   native_trig=(game_l is not None and game_l[0] not in (0, 5), game_r is not None and game_r[0] not in (0, 5)),
@@ -1622,6 +1767,7 @@ class Runner:
                 except Exception:
                     pass
             close_stream(stream)
+            self.stats.update(ww_trig_source=('off', 'off'), ww_native_haptics='')
             self.stats.update(active=False, takeover=False, vpad=None, record_native=False, voice_gate=False, voice_closed=False)
             try:
                 worker = self._retire_vision(vision, vpad if native else None, fx) or retiring
@@ -1670,10 +1816,7 @@ def main():
     # the audio loop must run every 5 ms; with the default 5 ms GIL switch interval the UI and the
     # screen reader could hold it for tens of ms -> speaker gaps / crackle
     sys.setswitchinterval(0.002)
-    cfg = dict(DEFAULTS)
-    if CONFIG.exists():
-        try: cfg.update(json.loads(CONFIG.read_text('utf-8-sig')))
-        except Exception: pass
+    cfg = load_config()
     import i18n                            # interface language: saved choice, else the Windows display language
     i18n.set_lang(cfg.get('lang') or i18n.system_lang())
     import ui_scifi

@@ -1,12 +1,11 @@
-"""Assemble the public release folder + zip (run after PyInstaller built dist/PS5Haptics and dist_deps/依赖.exe).
+"""在 PyInstaller 构建主程序与依赖安装器后生成发布目录和压缩包，不包含游戏 Mod。
 
   发布/PS5声音触感-v<ver>/
-    PS5声音触感/            the app (clean: no traces, no personal config)
-    依赖.exe                driver installer (admin)
-    依赖安装包/              official installers of usbip-win2, HidHide, ViGEmBus (+ their licenses)
+    PS5声音触感/            主程序，不含记录与个人配置
+    依赖.exe                驱动安装器（需要管理员权限）
+    依赖安装包/              usbip-win2、HidHide、ViGEmBus 官方安装包与许可证
     一键恢复手柄可见性.cmd/.ps1
-    影之刃零事件mod/         optional UE4SS mod
-    源码/                    GPL-3.0 source
+    源码/                    GPL-3.0 源码
     使用说明.md
 """
 import pathlib
@@ -33,13 +32,9 @@ def main():
     OUT.mkdir(parents=True)
     app = OUT / 'PS5声音触感'
     copytree(SRC / 'dist' / 'PS5Haptics', app,
-             ignore=shutil.ignore_patterns('traces', 'covers', 'config.json', 'event_fx*.json', 'selftest.log', 'last-error.txt', 'game_caps.json',
+             ignore=shutil.ignore_patterns('mods', 'traces', 'covers', 'config.json', 'event_fx*.json', 'selftest.log', 'last-error.txt', 'game_caps.json',
                                            'isolation-restore.json'))
     copytree(SRC / 'licenses', app / 'licenses')
-    mod_src = TOP / '影之刃零事件记录mod' / 'PS5EventLog' / 'Scripts'
-    (app / 'mods' / 'PS5EventLog' / 'Scripts').mkdir(parents=True, exist_ok=True)       # for「一键安装事件 mod」
-    for f in mod_src.iterdir():
-        shutil.copy2(f, app / 'mods' / 'PS5EventLog' / 'Scripts' / f.name)
     copytree(SRC / 'bin', app / 'bin')                                   # libVIIPER + VIIPERHost.exe + ViGEmClient
     shutil.copy2(SRC / 'LICENSE', app / 'LICENSE.txt')
     for p in ('Restore-Visibility.ps1',):
@@ -56,19 +51,10 @@ def main():
     # restore tool: DualSense only (the Betop patterns of the private build are not shipped)
     ps1 = (TOP / '一键恢复手柄可见性.ps1').read_text('utf-8-sig')
     ps1 = ps1.replace("'VID_20BC&PID_517[34]|VID_054C&PID_(0CE6|0DF2)'", "'VID_054C&PID_(0CE6|0DF2)'")
-    ps1 = ps1.replace('# Restores KP70C visibility after any bridge version (0.6/0.7/0.8/0.9/PBZ) or PS5Haptics takeover left HidHide hiding a pad.',
-                      '# Restores the DualSense after PS5声音触感 left HidHide hiding it (e.g. after a crash).')
+    ps1 = '\n'.join('# 异常退出后恢复被 HidHide 隐藏的 DualSense。'
+                    if line.startswith('# Restores KP70C visibility') else line for line in ps1.split('\n'))
     (OUT / '一键恢复手柄可见性.ps1').write_text(ps1, 'utf-8-sig')
     shutil.copy2(TOP / '一键恢复手柄可见性.cmd', OUT / '一键恢复手柄可见性.cmd')
-    mod = TOP / '影之刃零事件记录mod' / 'PS5EventLog'
-    if mod.exists():
-        copytree(mod, OUT / '影之刃零事件mod' / 'PS5EventLog', ignore=shutil.ignore_patterns('logs', 'research'))
-        (OUT / '影之刃零事件mod' / '安装方法.txt').write_text(
-            '可选：只有玩《影之刃零》并想要「事件特调」才需要。\n'
-            '1. 先给影之刃零安装 UE4SS（游戏目录\\platform\\steam\\ue4ss）。\n'
-            '2. 把 PS5EventLog 文件夹复制到 游戏目录\\platform\\steam\\ue4ss\\Mods\\ 下。\n'
-            '3. 启动游戏后会在 Mods\\PS5EventLog\\logs 生成事件日志，PS5声音触感会自动找到它。\n'
-            '这个 mod 只记录事件，不改变游戏行为；删除 enabled.txt 即停用。\n', 'utf-8')
     shutil.copy2(SRC / 'release' / '使用说明.md', OUT / '使用说明.md')
     # GPL-3.0 source
     s = OUT / '源码'; s.mkdir()

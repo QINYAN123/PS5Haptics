@@ -26,6 +26,34 @@ UA = 'PS5Haptics-updater'
 KEEP = ['config.json', 'event_fx.json', 'game_caps.json', 'isolation-restore.json', 'traces', 'covers']   # never overwritten
 
 
+def _note_lines(notes):
+    """提取发布说明正文，忽略标题、分隔线和纯格式标记。"""
+    lines = (notes or '').splitlines()
+    for i, raw in enumerate(lines):
+        line = raw.strip().lstrip('> ').strip()
+        if not line or line.startswith('#') or re.fullmatch(r'[-=*_\s]+', line):
+            continue
+        if i + 1 < len(lines) and re.fullmatch(r'={3,}', lines[i + 1].strip()):
+            continue
+        line = re.sub(r'^(?:[-+•]|\*(?!\*)|\d+[.)、])\s*', '', line)
+        line = re.sub(r'\[([^]]+)\]\([^)]+\)', r'\1', line)
+        line = line.replace('**', '').replace('__', '').replace('`', '').strip()
+        if line and line.rstrip('：:').casefold() not in ('更新亮点', '更新内容', "what's new", 'what’s new'):
+            yield line
+
+
+def summarize_notes(notes, max_len=64):
+    first = next(_note_lines(notes), '')
+    if max_len <= 0:
+        return ''
+    return first if len(first) <= max_len else first[:max_len - 1].rstrip() + '…'
+
+
+def preview_notes(notes, max_lines=6):
+    from itertools import islice
+    return '\n'.join(islice(_note_lines(notes), max(0, max_lines)))
+
+
 def vtuple(v):
     nums = re.findall(r'\d+', str(v))
     return tuple(int(n) for n in nums[:4]) or (0,)

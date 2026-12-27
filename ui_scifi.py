@@ -690,15 +690,6 @@ def other_fullscreen(own_hwnd=0, *, hwnd=None):
         return False
 
 
-def _find_pbz_log(results, quiet):
-    try:
-        from sysfix import find_pbz_log_dir
-        directory = find_pbz_log_dir()
-    except Exception:
-        directory = None
-    results.put((directory, quiet))
-
-
 class _RunnerTransitions:
     """Only the Tk thread schedules starts, repairs and process changes."""
     def __init__(self, root, running, stop):
@@ -756,7 +747,8 @@ VISION_CHOICES = {
 
 
 def vision_vars(cfg):
-    default_on = {'ww_window_guard', 'ww_menu_guard', 'ww_renodx_auto', 'ww_hdr_drop_recovery'}
+    from ps5_haptics_app import DEFAULTS
+    default_on = {k for k in VISION_SWITCHES if DEFAULTS.get(k) is True}
     values = {k: tk.BooleanVar(value=cfg.get(k) if isinstance(cfg.get(k), bool) else (k in default_on))
               for k in VISION_SWITCHES}
     for key, (_, choices) in VISION_CHOICES.items():
@@ -788,7 +780,18 @@ def vision_status(ww):
     return '  ·  '.join(fields)
 
 
+def ww_status_text(stats):
+    parts = [vision_status(stats.get('ww'))]
+    if 'native' in stats.get('ww_trig_source', ()):
+        parts.append(tr('4.0 原生扳机协同中'))
+    if stats.get('ww_native_haptics'):
+        parts.append(tr('4.0 原生触感共存'))
+    return '  ·  '.join(parts)
+
+
 def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
+    from ps5_haptics_app import migrate_config
+    migrate_config(cfg)
     global ZH
     ZH = i18n.ui_font()                    # Korean / Japanese / English need fonts with their glyphs
     install_translation()
@@ -809,7 +812,6 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     root.geometry(f'{px(1240)}x{px(830)}'); root.minsize(px(1100), px(760))
     _dark_titlebar(root)
     msgs = queue.Queue(); runner = {'r': None, 't': None}
-    pbz = {'status': None, 'started': None, 'checking': False, 'state': 'checking', 'notice': None}
 
     from pad_input import (BUTTON_LABELS, EDGE_BUTTONS, TARGET_BUTTONS, NONE_TARGET, MOUSE_TARGETS, ButtonMap,
                            target_label, source_label, keysym_to_target, parse_combo_target, make_combo_target,
@@ -818,7 +820,6 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     V = {
         'grip_profile': tk.StringVar(value=cfg['grip_profile']), 'trigger_profile': tk.StringVar(value=cfg['trigger_profile']),
         'haptic_style': tk.StringVar(value={'标准': '游戏', '电影': '影院', '音乐': '律动'}.get(cfg.get('haptic_style', '游戏'), cfg.get('haptic_style', '游戏'))),
-        'pbz_fx': tk.BooleanVar(value=cfg.get('pbz_fx', cfg.get('event_fx', True))),
         'ww_enabled': tk.BooleanVar(value=cfg.get('ww_enabled', True)),
         **{k: tk.DoubleVar(value=cfg.get(k, 1.0) * 100) for k in ('cinema_rumble', 'cinema_kick', 'cinema_trigger', 'music_kick', 'music_tick', 'music_trigger')},
         'ww_fx': tk.BooleanVar(value=cfg.get('ww_fx', cfg.get('event_fx', True))),
@@ -834,11 +835,11 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         'speaker_volume': tk.DoubleVar(value=cfg['speaker_volume'] * 100), 'speaker_gain': tk.DoubleVar(value=cfg.get('speaker_gain', 1.5) * 100),
         'record_native': tk.BooleanVar(value=cfg.get('record_native', False)),
         'event_fx': tk.BooleanVar(value=cfg.get('event_fx', True)), 'ww_vision': tk.BooleanVar(value=cfg.get('ww_vision', True)),
-        'ww_skill_icons': tk.BooleanVar(value=cfg.get('ww_skill_icons', False)),
+        'ww_skill_icons': tk.BooleanVar(value=cfg.get('ww_skill_icons', True)),
         'ww_skill_shadow': tk.BooleanVar(value=cfg.get('ww_skill_shadow', False)),
         'ww_bike_swap': tk.BooleanVar(value=cfg.get('ww_bike_swap', True)),
         'ww_bike_audio': tk.BooleanVar(value=cfg.get('ww_bike_audio', True)),
-        'ww_click_gate': tk.BooleanVar(value=cfg.get('ww_click_gate', True)), 'game_profiles': tk.BooleanVar(value=cfg.get('game_profiles', True)), 'capture': tk.StringVar(value=cfg.get('capture', '自动')), 'speaker_scene': tk.BooleanVar(value=cfg.get('speaker_scene', True)), 'pbz_log_dir': tk.StringVar(value=cfg.get('pbz_log_dir', '')),
+        'ww_click_gate': tk.BooleanVar(value=cfg.get('ww_click_gate', True)), 'game_profiles': tk.BooleanVar(value=cfg.get('game_profiles', True)), 'capture': tk.StringVar(value=cfg.get('capture', '自动')), 'speaker_scene': tk.BooleanVar(value=cfg.get('speaker_scene', True)),
     }
     PCT = ('grip_gain', 'trigger_gain', 'rumble_gain', 'speaker_volume', 'speaker_gain', 'cinema_rumble', 'cinema_kick', 'cinema_trigger',
            'music_kick', 'music_tick', 'music_trigger', 'button_gain', 'stick_dz_l', 'stick_dz_r', 'grip_left_gain', 'grip_right_gain', 'trigger_left_gain', 'trigger_right_gain')
@@ -931,8 +932,6 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         if miss:
             msgs.put('「' + mode + '」需要先安装：' + '、'.join(m[1] for m in miss) + '。正在打开依赖安装…')
             install_deps(); return
-        if V['pbz_fx'].get():
-            pbz_check()
         runner['r'] = r
         runner['t'] = threading.Thread(target=r.run, daemon=False); runner['t'].start()
 
@@ -945,9 +944,8 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         stop() if running() else start()
 
     # settings that the running engine picks up live (within 0.5 s) vs the ones that need a restart
-    RESTART_KEYS = {'mode': '连接方式', 'pbz_fx': '影之刃零事件特调', 'ww_fx': '鸣潮事件特调',
-                    'ww_vision': '鸣潮扳机', 'ww_skill_icons': '按技能图标就绪', 'ww_skill_shadow': '鸣潮识别对照记录', 'foreground_exe': '指定前台游戏',
-                    'pbz_log_dir': '事件日志目录'}
+    RESTART_KEYS = {'mode': '连接方式', 'ww_fx': '鸣潮事件特调',
+                    'ww_vision': '鸣潮扳机', 'ww_skill_icons': '按技能图标就绪', 'ww_skill_shadow': '鸣潮识别对照记录', 'foreground_exe': '指定前台游戏'}
     RESTART_KEYS.update({k: '画面识别与提示' for k in (*VISION_SWITCHES, *VISION_CHOICES, 'ww_hdr_ui_nits')
                          if k not in ('speaker_suppress_music', 'ww_lightbar_hint', 'input_edge_trace')})
     RESTART_KEYS['input_edge_trace'] = VISION_SWITCHES['input_edge_trace']
@@ -1055,10 +1053,14 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
 
     # ---- update banner (no pop-up): a newer release on GitHub -> online update or manual download
     UB = mix(BG, GREEN, 0.14)
-    upd = {'info': None, 'busy': False}
+    upd = {'info': None, 'busy': False, 'checking': False}
+    update_status = update_actions = update_preview = None
     ubar = tk.Frame(root, bg=UB, highlightthickness=1, highlightbackground=GREEN)
     ubar_lb = tk.Label(ubar, text='', bg=UB, fg=GREEN, font=(ZH, 10, 'bold'), anchor='w')
-    ubar_lb.pack(side='left', padx=px(14), pady=px(6), fill='x', expand=True)
+    def update_message(text, fg=GREEN):
+        ubar_lb.configure(text=text, fg=fg)
+        if update_status is not None:
+            update_status.configure(text=text, fg=fg)
 
     def upd_skip():
         if upd['info']:
@@ -1074,12 +1076,13 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         webbrowser.open(updater.notes_url((upd['info'] or {}).get('page'), i18n.LANG))
 
     def upd_online():
-        if upd['busy'] or not upd['info']:
+        if upd['busy'] or upd['checking'] or not upd['info']:
             return
         info = upd['info']
         import sys as _s
         if not getattr(_s, 'frozen', False) or not info.get('url'):
-            ubar_lb.configure(text='这个版本不能在线更新（源码运行或没有更新包），请点「GitHub 下载」手动更新'); return
+            update_message('这个版本不能在线更新（源码运行或没有更新包），请点「GitHub 下载」手动更新', AMBER)
+            return
         upd['busy'] = True
 
         def work():
@@ -1095,9 +1098,9 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
                     if pct == last_progress:
                         return
                     last_progress = pct
-                    root.after(0, lambda: ubar_lb.configure(text=f'正在下载 v{info["version"]} … {pct}'))
+                    root.after(0, lambda p=pct: update_message(f'正在下载 v{info["version"]} … {p}'))
                 updater.download(info['url'], dst, prog, expected_size=info.get('size'), digest=info.get('digest'))
-                root.after(0, lambda: ubar_lb.configure(text='下载完成，正在准备更新…'))
+                root.after(0, lambda: update_message('下载完成，正在准备更新…'))
                 updater.start_update(dst)
                 dst = None  # the detached updater now owns this ZIP
                 root.after(0, finish)
@@ -1107,7 +1110,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
                 err = str(exc)
                 def fail():
                     upd['busy'] = False
-                    ubar_lb.configure(text=f'在线更新失败（{err[:60]}）：请点「GitHub 下载」手动更新', fg=AMBER)
+                    update_message(f'在线更新失败（{err[:60]}）：请点「GitHub 下载」手动更新', AMBER)
                 root.after(0, fail)
         threading.Thread(target=work, daemon=True).start()
 
@@ -1118,21 +1121,76 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     for txt, fn, filled in (('忽略此版本', upd_skip, False), ('GitHub 下载', upd_manual, False), ('在线更新', upd_online, True), ('更新日志', upd_notes, False)):
         NeonButton(ubar, txt, fn, w=118 if filled else 112, h=30, size=10, color=GREEN, bg=UB, filled=filled).pack(side='right', padx=(0, px(8)), pady=px(4))
 
-    def show_update(info, manual=False):
+    ubar_lb.pack(side='left', padx=px(14), pady=px(6), fill='x', expand=True)
+    ubar_lb.bind('<Configure>', lambda e: ubar_lb.configure(wraplength=max(px(180), e.width - px(6))))
+
+    def show_update(info, manual=False, failed=False):
+        import updater
+        upd['checking'] = False
+        if failed:
+            prev = upd['info']
+            if prev:
+                version = prev['version']
+                msg = tr(f'检查更新失败（保留上次发现的新版本 v{version}）')
+                if update_status is not None:
+                    update_status.configure(text=msg, fg=AMBER)
+                if update_actions is not None:
+                    update_actions.pack(side='left')
+                notes = updater.preview_notes(prev.get('notes'))
+                if notes and update_preview is not None:
+                    update_preview.configure(text=notes)
+                    update_preview.pack(fill='x', pady=(px(6), 0))
+                if manual or cfg.get('skip_version') != version:
+                    first = updater.summarize_notes(prev.get('notes'))
+                    ubar_lb.configure(text=msg + (f'  ·  {first}' if first else ''), fg=AMBER)
+                    ubar.pack(fill='x', padx=px(14), pady=(px(8), 0), after=head)
+                return
+            upd['info'] = None
+            if update_actions is not None:
+                update_actions.pack_forget()
+            if update_preview is not None:
+                update_preview.pack_forget()
+            ubar.pack_forget()
+            update_message('检查更新失败', AMBER)
+            return
+        upd['info'] = info
+        if update_actions is not None:
+            update_actions.pack_forget()
+        if update_preview is not None:
+            update_preview.pack_forget()
+        ubar.pack_forget()
         if not info:
+            update_message('已是最新版')
             if manual:
                 msgs.put(f'已经是最新版本（v{about.VERSION}）。')
             return
+        version = info['version']
+        if update_status is not None:
+            update_status.configure(text=tr('发现新版本') + f' v{version}', fg=GREEN)
+        if update_actions is not None:
+            update_actions.pack(side='left')
+        notes = updater.preview_notes(info.get('notes'))
+        if notes and update_preview is not None:
+            update_preview.configure(text=notes)
+            update_preview.pack(fill='x', pady=(px(6), 0))
         if not manual and cfg.get('skip_version') == info['version']:
             return
-        upd['info'] = info
-        first = next((l.strip(' #*-') for l in info['notes'].splitlines() if l.strip(' #*-')), '')
-        ubar_lb.configure(text=f'发现新版本 v{info["version"]}（当前 v{about.VERSION}）' + (f'：{first[:50]}' if first else ''), fg=GREEN)
-        if not ubar.winfo_ismapped():
-            ubar.pack(fill='x', padx=px(14), pady=(px(8), 0), after=head)
+        first = updater.summarize_notes(info.get('notes'))
+        ubar_lb.configure(text=tr('发现新版本') + f' v{version}' + (f'  ·  {first}' if first else ''), fg=GREEN)
+        ubar.pack(fill='x', padx=px(14), pady=(px(8), 0), after=head)
         msgs.put(f'发现新版本 v{info["version"]}，可以在顶部点「在线更新」，或到 GitHub 手动下载。')
 
     def check_update(manual=False):
+        if upd['checking'] or upd['busy']:
+            return
+        upd['checking'] = True
+        update_message('检查中…', CYAN)
+        if update_actions is not None:
+            update_actions.pack_forget()
+        if update_preview is not None:
+            update_preview.pack_forget()
+        ubar.pack_forget()
+
         def work():
             import updater
             try:
@@ -1140,6 +1198,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
             except Exception as exc:
                 if manual:
                     msgs.put(f'检查更新失败（{str(exc)[:60]}），可以到 GitHub 主页查看：{about.RELEASES_URL}')
+                root.after(0, lambda: show_update(None, failed=True))
                 return
             root.after(0, lambda: show_update(info, manual))
         threading.Thread(target=work, daemon=True).start()
@@ -1213,7 +1272,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     side.bind('<Button-1>', lambda e: show(NAV[e.y // px(62)][0]) if e.y < len(NAV) * px(62) else None)
     root._show = show                       # page switch hook (screenshots / scripted demos)
     root._start = start; root._switch_scene = switch_scene
-    root._hooks = {}                        # (scripted checks)
+    root._hooks = dict(show_update=show_update, check_update=check_update)                        # (scripted checks)
     root._pages = [n for n, _e, _i in NAV]
 
     def page(name, scroll=False):
@@ -1264,14 +1323,6 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     next_buttons = {'deps': NeonButton(nextbar, '一键安装依赖', lambda: install_deps(), w=130, h=30, size=10, color=AMBER, bg=NB),
                     'repair': NeonButton(nextbar, '修复手柄', lambda: repair_pad_ui(), w=110, h=30, size=10, color=AMBER, bg=NB)}
     row1 = tk.Frame(pg, bg=BG); row1.pack(fill='both', expand=True)
-    pbz_bg = mix(BG, AMBER, 0.12)
-    pbz_bar = tk.Frame(pg, bg=pbz_bg, highlightthickness=1, highlightbackground=AMBER)
-    pbz_banner = tk.Label(pbz_bar, bg=pbz_bg, fg=AMBER, font=(ZH, 10, 'bold'), anchor='w', justify='left')
-    pbz_banner.pack(side='left', fill='x', expand=True, padx=px(12), pady=px(6))
-    NeonButton(pbz_bar, '检查事件 Mod', lambda: open_detail('影之刃零'), w=156, h=30,
-               size=10, color=AMBER, bg=pbz_bg).pack(side='right', padx=px(8))
-    pbz_banner.bind('<Configure>', lambda e: pbz_banner.configure(wraplength=max(px(300), e.width)))
-
     def update_next(run):
         need = NEEDS.get(SC('mode'), ())
         step = next_step(run, pad['state'], [m[1] for m in sysstate['missing'] if m[0] in need]) if (pad['known'] or run) else None
@@ -1346,9 +1397,9 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     ev_box = tk.Text(p_ev.body, bg=PANEL, fg=TEXT, font=(ZH, 9), relief='flat', height=7, width=26, bd=0, highlightthickness=0, state='disabled', cursor='arrow')
     ev_box.configure(width=24); ev_box.pack(fill='both', expand=True); ev_box.tag_configure('t', foreground=FAINT); ev_box.tag_configure('n', foreground=AMBER)
     ev_state = {'last': None}
-    ev_box.configure(state='normal'); ev_box.insert('1.0', tr('影之刃零、鸣潮里触发的事件会显示在这里。'), 't'); ev_box.configure(state='disabled')
+    ev_box.configure(state='normal'); ev_box.insert('1.0', tr('鸣潮里触发的事件会显示在这里。'), 't'); ev_box.configure(state='disabled')
 
-    # ---- 游戏: 鸣潮 / 影之刃零 / 通用 / 沉浸模式 / 系统检查
+    # ---- 游戏: 鸣潮 / 通用 / 沉浸模式 / 系统检查
     gp = page('游戏适配', scroll=True); lock_note(gp)
     grid_view = tk.Frame(gp, bg=BG); grid_view.pack(fill='x')
     details = {}
@@ -1368,15 +1419,13 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         grid_view.pack_forget()
         for f in details.values(): f.pack_forget()
         details[key].pack(fill='x')
-        if key == '影之刃零':
-            pbz_check()
 
     def open_detail(key):                   # (scripted screenshots)
         if key in SCENES:
             V['scene'].set(key); show('设置')
         else:
             show('游戏适配'); show_detail(key)
-    root._detail = open_detail; root._detail_keys = list(SCENES) + ['鸣潮', '影之刃零']
+    root._detail = open_detail; root._detail_keys = list(SCENES) + ['鸣潮']
 
     pg = None
 
@@ -1388,13 +1437,13 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
 
     p = module('鸣潮', 'WUTHERING WAVES', GREEN, '鸣潮（Client-Win64-Shipping.exe）在前台时自动生效。读屏幕识别技能状态，不注入、不修改游戏。')
     Toggle(p.body, '鸣潮专属调校', V['game_profiles'], '在前台时自动切换：原生震动降到 60%、握把风格改为细节丰富', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
-    Toggle(p.body, '鸣潮自适应扳机', V['ww_vision'], '默认在画面显示角色的 L2 / R2 操作提示时，两侧持续有阻力。菜单或过场隐藏提示后解除。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
-    Toggle(p.body, '按技能图标就绪（AI，可选）', V['ww_skill_icons'], '开启后分别读取声骸和大招的图标及冷却，决定各侧阻力。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
+    Toggle(p.body, '鸣潮自适应扳机', V['ww_vision'], '默认开启。优先透传鸣潮 4.0 原生扳机，保留完整行程，仅增强空闲侧。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
+    Toggle(p.body, '按技能图标就绪', V['ww_skill_icons'], '默认识别声骸和大招图标及冷却。技能就绪时，空闲侧出现咔哒阻力。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '鸣潮识别对照记录', V['ww_skill_shadow'], '在日志记录新模型和现有技能判定的分歧。配合「按技能图标就绪」使用，重启触感引擎生效。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '科考摩托 R1／R2 互换', V['ww_bike_swap'], '原生透传识别到科考摩托的 R1 加速提示时，实体 R2 加速，实体 R1 执行原 R2 动作。离开摩托界面恢复。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '摩托氮气随声音增加阻力', V['ww_bike_audio'], '使用鸣潮进程声音的 45–140 Hz 低频调节 R2 阻力。没有进程声音时使用基础阻力。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '扳机按到咔哒点才释放', V['ww_click_gate'], '技能就绪时，扳机要按过咔哒点游戏才收到按键，不会误放技能（仅原生透传）', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
-    Toggle(p.body, '鸣潮事件特调', V['ww_fx'], '配合「按技能图标就绪」使用。识别到释放大招、声骸或共鸣回路特殊技时，追加专属握把震动。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
+    Toggle(p.body, '鸣潮事件特调', V['ww_fx'], '默认开启。大招、声骸和共鸣回路特殊技追加握把反馈，原生触感直连时仍保留。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
 
     def vision_section(title):
         tk.Label(p.body, text=title, bg=PANEL, fg=GREEN, font=(ZH, 11, 'bold'),
@@ -1446,143 +1495,32 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     vision_toggle('ww_freeze_compensation', '需开启按技能图标就绪')
     vision_toggle('input_edge_trace')
 
-    p = module('影之刃零', 'PHANTOM BLADE ZERO', MAG, '需要另装事件记录 mod（PS5EventLog，发布包「影之刃零事件mod」文件夹）。mod 只记录事件，不改变游戏行为。')
-    Toggle(p.body, '影之刃零事件特调', V['pbz_fx'], '格挡 / 精准格挡 / 完美格挡 / 完美闪避 / 受击 / 破防 / 处决分别给不同的握把、扳机和扬声器反馈', color=MAG, wrap=820).pack(fill='x', pady=px(4))
-    fr = tk.Frame(p.body, bg=PANEL); fr.pack(fill='x', pady=(px(8), px(2)))
-    tk.Label(fr, text='事件日志目录', bg=PANEL, fg=TEXT, font=(ZH, 10)).pack(side='left')
-    tk.Entry(fr, textvariable=V['pbz_log_dir'], width=50, bg=PANEL2, fg=CYAN, insertbackground=CYAN, relief='flat', font=(MONO, 9),
-             highlightthickness=1, highlightbackground=LINE2, highlightcolor=CYAN).pack(side='left', padx=px(12), ipady=px(4))
-    pbz_lb = tk.Label(p.body, text='', bg=PANEL, fg=FAINT, font=(ZH, 9), anchor='w')
-
-    pbz_results = queue.SimpleQueue()
-
-    def pbz_auto(quiet=False):
-        threading.Thread(target=_find_pbz_log, args=(pbz_results, quiet), daemon=True).start()
-
-    def show_pbz_result(d, quiet):
-        if d:
-            if not quiet:
-                V['pbz_log_dir'].set(str(d)); msgs.put('找到影之刃零事件日志目录：' + str(d))
-            pbz_lb.configure(text='✓ 已找到 mod：' + str(d) + ('（留空时每次启动自动使用它）' if not V['pbz_log_dir'].get() else ''), fg=GREEN)
-        else:
-            pbz_lb.configure(text='✗ 没有在 Steam 库里找到 PS5EventLog mod：没装影之刃零或没装 mod 时可以忽略', fg=FAINT)
-            if not quiet:
-                msgs.put('没有在 Steam 库里找到影之刃零的 PS5EventLog mod，请先安装 mod 或点「浏览」手动选择。')
-
-    def pbz_browse():
-        from tkinter import filedialog
-        d = filedialog.askdirectory(title=tr('选择 PS5EventLog 的 logs 文件夹'))
-        if d: V['pbz_log_dir'].set(d)
-    NeonButton(fr, '自动查找', pbz_auto, w=96, h=30, size=9).pack(side='left')
-    NeonButton(fr, '浏览…', pbz_browse, w=80, h=30, size=9).pack(side='left', padx=px(6))
-    pbz_lb.pack(fill='x', pady=(px(4), 0))
-    req = Panel(details['影之刃零'], '运行条件', 'REQUIREMENTS', accent=AMBER)
-    req.pack(fill='x', pady=(0, px(10)), before=p)
-    req_status = tk.Label(req.body, text='检测中…', bg=PANEL, fg=AMBER, font=(ZH, 12, 'bold'),
-                          justify='left', anchor='w', wraplength=px(890))
-    req_status.pack(fill='x', pady=(0, px(6)))
-    req_lb = tk.Label(req.body, text='检测中…', bg=PANEL, fg=TEXT, font=(ZH, 10), justify='left', anchor='w', wraplength=px(900))
-    req_lb.pack(fill='x')
-    tk.Label(req.body, justify='left', anchor='w', bg=PANEL, fg=DIM, font=(ZH, 9), wraplength=px(900), text=(
-        '事件特调需要两样东西：\n'
-        '① UE4SS（社区的虚幻引擎 mod 加载器）：点「打开 UE4SS 下载页」，在 Nexus 下载影之刃零版本，按页面说明解压到\n'
-        '　 游戏目录\\platform\\steam\\（和 PBZ.exe 同一层，解压后应有 ue4ss 文件夹和 dwmapi.dll）。\n'
-        '② 本软件的事件 mod PS5EventLog：装好 UE4SS 后点「一键安装事件 mod」。它只记录格挡、受击等事件，不改变游戏行为。\n'
-        '没有这两样也能玩：原生透传（游戏原生扳机和音圈）和声音触感照常工作，只是没有按事件定制的反馈。'
-    )).pack(fill='x', pady=(px(6), px(8)))
-    fr = tk.Frame(req.body, bg=PANEL); fr.pack(fill='x')
-
-    def pbz_check():
-        if pbz['checking']:
-            return
-        pbz['checking'] = True
-        log_dir = V['pbz_log_dir'].get()
-
-        def done(st):
-            pbz['checking'] = False
-            if log_dir != V['pbz_log_dir'].get():
-                pbz_check()
-                return
-            pbz['status'] = st
-            show_pbz()
-
-        def work():
-            try:
-                import sysfix
-                st = sysfix.pbz_status(log_dir)
-            except Exception as exc:
-                st = {'error': str(exc)}
-            root.after(0, done, st)
-        threading.Thread(target=work, daemon=True).start()
-
-    pbz_states = {
-        'checking': ('检测中…', '正在检查 UE4SS 和事件 Mod'),
-        'error': ('检测失败', '无法检查事件 Mod，请重新检测。'),
-        'game_missing': ('未找到游戏', '未找到游戏安装目录。可手动选择事件日志目录。'),
-        'loader_missing': ('缺少 UE4SS', '缺少 UE4SS。请先安装加载器，再安装事件 Mod。'),
-        'mod_missing': ('缺少 Mod', '缺少 PS5EventLog。请点「一键安装事件 mod」。'),
-        'mod_disabled': ('Mod 已停用', 'PS5EventLog 已停用。请重新安装并重启游戏。'),
-        'mod_old': ('Mod 待更新', 'PS5EventLog 与随软件附带的版本不同。请检查版本，更新后重启游戏。'),
-        'manual': ('手动目录', '已设置手动日志目录。启动游戏后检查是否写入本次日志。'),
-        'ready': ('依赖已安装', 'UE4SS 和 PS5EventLog 文件已找到。启动游戏后验证事件日志。'),
-        'waiting': ('等待事件日志', '正在等待本次游戏的事件日志。'),
-        'no_log': ('未见事件日志', '本次游戏运行超过 3 分钟仍未发现事件日志。请检查加载器、Mod 和日志目录。'),
-        'logging': ('已见事件日志', '已检测到本次游戏的事件日志。'),
-    }
-    pbz_warnings = {'error', 'loader_missing', 'mod_missing', 'mod_disabled', 'mod_old', 'no_log'}
-
-    def pbz_badge():
-        state = pbz['state']
-        return pbz_states[state][0], AMBER if state in pbz_warnings else GREEN if state == 'logging' else DIM
-
-    def show_pbz():
-        from sysfix import pbz_event_state
-        st = pbz['status']
-        state = pbz_event_state(st, pbz['started'])
-        pbz['state'] = state
-        message = pbz_states[state][1]
-        color = pbz_badge()[1]
-        req_status.configure(text=message, fg=color)
-        lines = []
-        if st and st.get('game'):
-            lines = ['✓ 游戏：' + st['game'],
-                     '✓ UE4SS 已安装' if st['ue4ss'] else '✗ 没有安装 UE4SS：请先按下面说明安装',
-                     {'ok': '✓ 事件 mod 已安装（最新）', 'old': '! 事件 mod 版本较旧：点「一键安装事件 mod」更新',
-                      'disabled': '! 事件 mod 被停用（缺 enabled.txt）：点「一键安装事件 mod」重新启用',
-                      None: '✗ 没有安装事件 mod'}[st['mod']]]
-        elif st and st.get('error'):
-            lines = [st['error']]
-        req_lb.configure(text='\n'.join(lines))
-        show_warning = V['pbz_fx'].get() and V['scene'].get() == '游戏' and (
-            state in pbz_warnings or (state == 'game_missing' and games_on['pbz']))
-        if show_warning:
-            notice = '影之刃零事件特调：' + message
-            pbz_banner.configure(text=notice)
-            if not pbz_bar.winfo_manager():
-                pbz_bar.pack(fill='x', before=row1, pady=(0, px(6)))
-            if running() and notice != pbz['notice']:
-                msgs.put(notice)
-                pbz['notice'] = notice
-        else:
-            pbz_bar.pack_forget()
-            pbz['notice'] = None
-        cards['影之刃零'].redraw()
-
-    def pbz_install():
-        import sysfix
-        ok, msg = sysfix.install_pbz_mod(); msgs.put(msg); pbz_check()
-
-    def open_nexus():
-        import webbrowser, sysfix
-        webbrowser.open(sysfix.PBZ_NEXUS_UE4SS)
-    NeonButton(fr, '打开 UE4SS 下载页', open_nexus, w=170, h=32, size=10, color=MAG).pack(side='left')
-    NeonButton(fr, '一键安装事件 mod', pbz_install, w=160, h=32, size=10, color=MAG).pack(side='left', padx=px(8))
-    NeonButton(fr, '重新检测', pbz_check, w=100, h=32, size=10).pack(side='left')
-    root.after(1500, pbz_check)
-    root.after(1200, lambda: pbz_auto(quiet=True))
+    guide = Panel(details['鸣潮'], '鸣潮 4.0 · RenoDX HDR 与 DLSS 5 必设', 'HDR / DLSS', accent=CYAN)
+    guide.pack(fill='x', pady=(0, px(10)))
+    for heading, tips in (
+        ('通用必设', ('使用无边框窗口，保持 HUD 可见且不透明度为 100%，确保画面识别与 DLSS 5 叠加正常。',)),
+        ('RenoDX HDR 必设', (
+            '开启 Windows HDR，关闭自动 HDR、NVIDIA RTX HDR 和游戏内原生 HDR，避免双重色调映射。',
+            '使用 4.0 原生 HDR 时，请关闭或移除 RenoDX。',
+            'ReShade → RenoDX · ToneMapUINits 建议 150–280 nits，自动读取 ReShade.ini 校准，无需手填。',
+            'SwapChainGammaCorrection = 2 (Gamma 2.2)   ·   UIVisibility = 1',
+            'HUDOpacity / StatusTextOpacity / TextOpacity = 100')),
+        ('DLSS 5 神经渲染必设', (
+            '启用前锁定分辨率和 DLSS 档位，勿在局内切换。游戏目录只保留一个 NGX 注入器。',
+            'RENODX-DLSS · DirectNeuralRenderingBlockHudless = 0，防止 HUD 边缘失真干扰技能和血条识别。',
+            'DirectNeuralRenderingUiCorrectionMode = 0，避免 UI 亮度偏移。',
+            'DirectNeuralRenderingAutoMask = 1',
+            '多帧生成 RenoDX.MFGUnlock · HDRCompatibilityMode = 2，防止 HDR 闪烁或出现灰条。')),
+    ):
+        section_box = tk.Frame(guide.body, bg=PANEL2, padx=px(12), pady=px(8))
+        section_box.pack(fill='x', pady=px(3))
+        tk.Label(section_box, text=heading, bg=PANEL2, fg=CYAN, font=(ZH, 10, 'bold')).pack(anchor='w')
+        for tip in tips:
+            tk.Label(section_box, text=tip, bg=PANEL2, fg=TEXT, font=(ZH, 10), anchor='w',
+                     justify='left', wraplength=px(800)).pack(fill='x', pady=px(2))
 
     SCENE_INFO = {
-        '游戏': (CYAN, 'impact', '玩游戏：只把打击、碰撞、爆炸变成触感；支持 PS5 手柄的游戏保留原生扳机和音圈；鸣潮、影之刃零有专属适配。'),
+        '游戏': (CYAN, 'impact', '玩游戏：只把打击、碰撞、爆炸变成触感；支持 PS5 手柄的游戏保留原生扳机和音圈；鸣潮支持技能与事件增强。'),
         '影院': (AMBER, 'cinema', '看电影 / 剧集：低频隆隆、爆炸厚重；扬声器播放全部声音。不需要虚拟手柄，自动截播放器或浏览器的声音。'),
         '音乐': (MAG, 'rhythm', '听音乐 / 音游：握把和扳机跟着鼓点律动；扬声器可播放全部声音。也适合给没有手柄震动的游戏「加氛围」。'),
     }
@@ -2619,7 +2557,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     show_mapping()
 
     # ---- the library grid
-    games_on = {'ww': False, 'pbz': False}
+    games_on = {'ww': False}
 
     def section(title, sub):
         hd = tk.Frame(grid_view, bg=BG); hd.pack(fill='x', pady=(px(4), px(8)))
@@ -2636,13 +2574,8 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     cards['鸣潮'] = GameCard(row, '鸣潮', '读屏技能识别 · 自适应扳机 · 事件特调', art='impact', accent=GREEN,
                            is_on=lambda: V['ww_enabled'].get(), badge=lambda: ('运行中', GREEN) if games_on['ww'] else None,
                            on_click=lambda: toggle(V['ww_enabled']), on_gear=lambda: show_detail('鸣潮'))
-    cards['影之刃零'] = GameCard(row, '影之刃零', '格挡 · 闪避 · 受击事件特调', art='impact', accent=MAG,
-                             is_on=lambda: V['pbz_fx'].get(), badge=pbz_badge,
-                             on_click=lambda: toggle(V['pbz_fx']), on_gear=lambda: show_detail('影之刃零'),
-                             on_text='已选择')
-    for c in ('鸣潮', '影之刃零'):
-        cards[c].pack(side='left', padx=(0, px(16)))
-    tk.Label(grid_view, text='其他游戏不用设置，打开就能用：在「游戏」场景下自动把前台游戏的声音转成触感，支持 PS5 手柄的游戏走原生透传。',
+    cards['鸣潮'].pack(side='left', padx=(0, px(16)))
+    tk.Label(grid_view, text='索尼第一方移植游戏、影之刃零等支持 PS5 手柄的游戏无需安装 Mod。选择「原生透传」即可使用原生自适应扳机、音圈触感和手柄扬声器。',
              bg=BG, fg=DIM, font=(ZH, 9), anchor='w', justify='left', wraplength=px(940)).pack(fill='x')
 
     # ---- my games: cards the person adds; each can use the general settings or its own
@@ -2827,50 +2760,29 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     rebuild_library(); root._show_game = show_game
     def redraw_cards(*a):
         for c in list(cards.values()) + list(lib['cards'].values()): c.redraw()
-    for k in ('ww_enabled', 'pbz_fx', 'scene'):
+    for k in ('ww_enabled', 'scene'):
         V[k].trace_add('write', redraw_cards)
-    for k in ('pbz_fx', 'scene'):
-        V[k].trace_add('write', lambda *_: show_pbz())
-    V['pbz_log_dir'].trace_add('write', lambda *_: root.after_idle(pbz_check))
 
     def load_covers():
         import covers
         from PIL import Image
-        for key, appid in (('鸣潮', 3513350), ('影之刃零', 4115450)):
-            try:
-                path = covers.game_cover(appid)
-                if path:
-                    img = Image.open(path).convert('RGB'); root.after(0, lambda k=key, im=img: cards[k].set_cover(im))
-            except Exception:
-                pass
+        try:
+            path = covers.game_cover(3513350)
+            if path:
+                with Image.open(path) as source:
+                    img = source.convert('RGB')
+                root.after(0, lambda: cards['鸣潮'].set_cover(img))
+        except Exception:
+            pass
     threading.Thread(target=load_covers, daemon=True).start()
 
     def watch_games():
         import proc_loopback as plb
-        from sysfix import process_start_time
-        last_pid = None
-        started = None
-
-        def update_pbz(running_game, start_time):
-            games_on['pbz'] = running_game
-            if pbz['started'] != start_time:
-                pbz['started'] = start_time
-                show_pbz()
-            if running_game:
-                pbz_check()
-
         while True:
             try:
                 user_exes = [exe_name(g) for g in list(games()) if exe_name(g)]
-                active_exes = plb.find_pids('Client-Win64-Shipping.exe', 'PBZ.exe', 'PBZ-Win64-Shipping.exe', *user_exes)
+                active_exes = plb.find_pids('Client-Win64-Shipping.exe', *user_exes)
                 games_on['ww'] = 'client-win64-shipping.exe' in active_exes
-                found = (plb.find_pid('PBZ.exe', 'PBZ-Win64-Shipping.exe')
-                         if ('pbz.exe' in active_exes or 'pbz-win64-shipping.exe' in active_exes) else None)
-                pid = found[0] if found else None
-                if pid != last_pid:
-                    last_pid = pid
-                    started = (process_start_time(pid) or time.time()) if pid is not None else None
-                root.after(0, update_pbz, pid is not None, started)
                 lib['running'] = {exe for exe in user_exes if exe in active_exes}
                 root.after(0, redraw_cards)
             except Exception:
@@ -3019,9 +2931,25 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     Segmented(fr, lang_var, tuple(lang_names.values()), cell=64).pack(side='left')
     lang_var.trace_add('write', lambda *a: set_language(next(c for c, n in lang_names.items() if n == lang_var.get())))
     tk.Label(fr, text='切换后软件会自动重启', bg=PANEL, fg=FAINT, font=(ZH, 9)).pack(side='left', padx=px(10))
-    fr = tk.Frame(p.body, bg=PANEL); fr.pack(fill='x')
-    tk.Label(fr, text=f'当前版本 v{about.VERSION}', bg=PANEL, fg=TEXT, font=(ZH, 10)).pack(side='left', padx=(0, px(14)))
-    NeonButton(fr, '检查更新', lambda: check_update(manual=True), w=110, h=32, size=10).pack(side='left')
+    release = tk.Frame(p.body, bg=PANEL2, padx=px(14), pady=px(10))
+    release.pack(fill='x')
+    tk.Label(release, text=tr('版本与更新') + f'   v{about.VERSION}  ·  ' + tr(about.RELEASE_TITLE),
+             bg=PANEL2, fg=CYAN, font=(ZH, 11, 'bold')).pack(anchor='w')
+    tk.Label(release, text='\n'.join('•  ' + tr(item) for item in about.RELEASE_HIGHLIGHTS),
+             bg=PANEL2, fg=TEXT, anchor='w', justify='left', wraplength=px(800),
+             font=(ZH, 10)).pack(fill='x', pady=px(6))
+    update_status = tk.Label(release, text='未检查', bg=PANEL2, fg=DIM, font=(ZH, 10, 'bold'),
+                             anchor='w', justify='left', wraplength=px(800))
+    update_status.pack(fill='x', pady=(px(4), px(6)))
+    fr = tk.Frame(release, bg=PANEL2)
+    fr.pack(fill='x')
+    NeonButton(fr, '检查更新', lambda: check_update(manual=True), w=156, h=32, size=10, bg=PANEL2).pack(side='left')
+    update_actions = tk.Frame(fr, bg=PANEL2)
+    for title, action in (('在线更新', upd_online), ('更新日志', upd_notes), ('GitHub 下载', upd_manual)):
+        NeonButton(update_actions, title, action, w=144, h=32, size=10, bg=PANEL2, color=GREEN,
+                   filled=action == upd_online).pack(side='left', padx=(px(8), 0))
+    update_preview = tk.Label(release, bg=PANEL2, fg=TEXT, font=(ZH, 10), anchor='w',
+                              justify='left', wraplength=px(800))
 
     p = Panel(pg, '通用设置', 'GENERAL', accent=CYAN); p.pack(fill='x', pady=(0, px(10)))
     fr = tk.Frame(p.body, bg=PANEL); fr.pack(fill='x', pady=px(4))
@@ -3088,8 +3016,6 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     def pump():
         tick['n'] += 1; slow = tick['n'] % 4 == 0
         # The worker can finish after the window closes. Only the GUI thread touches Tk.
-        while not pbz_results.empty():
-            show_pbz_result(*pbz_results.get())
         while not system_results.empty():
             result = system_results.get()
             if isinstance(result, str):
@@ -3141,7 +3067,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         except Exception:
             fg = True
         if ww_status.winfo_ismapped():
-            ww_status.configure(text=vision_status(s.get('ww')))
+            ww_status.configure(text=ww_status_text(s))
         if 'sync_layout' in map_state:
             map_state['sync_layout']()
         if cur['p'] == '按键映射' and fg:
@@ -3180,7 +3106,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
                 p_ww.pack_forget()
             if s.get('profile') and ww:
                 note = f'截图 {ww[1]} 帧' + (f'  错误 {ww[2]}' if ww[2] else '')
-                hexes.update_vals(ww[0], note, context=not cfg.get('ww_skill_icons', False))
+                hexes.update_vals(ww[0], note, context=not cfg.get('ww_skill_icons', True))
             else:
                 hexes.update_vals(None, '切到鸣潮后自动识别技能栏' if run else '未启动')
             fxl = s.get('fx_last')

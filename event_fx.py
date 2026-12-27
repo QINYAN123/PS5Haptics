@@ -1,13 +1,4 @@
-"""Event-driven haptic tuning ("事件特调") layered on top of the game's own DualSense output.
-
-Reads the PS5EventLog UE4SS mod's live log (events-*.tsv, one line per game event, flushed at
-once) and, per matching rule:
-  * adds short synthesized grip waveforms (voice coils) - clicks, thumps, sweeps, ramps;
-  * scales the game's native haptic waveform for a while (native_gain), e.g. to make a normal
-    parry lighter than a perfect one, or to grade ForceFeedbackLevel1..4 properly;
-  * overrides the adaptive triggers for a few hundred ms, then hands them back to the game.
-Rules live in event_fx.json next to the exe (written with defaults on first run).
-"""
+"""通用事件反馈引擎，支持鸣潮画面事件和自定义 event_fx.json 规则。"""
 import collections
 import copy
 import json
@@ -18,13 +9,10 @@ import numpy as np
 from haptic_dsp import RATE
 from ds_hid import effect_vibration, effect_feedback
 
-DEFAULT_LOG_DIR = r'C:\Program Files (x86)\Steam\steamapps\common\PBZ\platform\steam\ue4ss\Mods\PS5EventLog\logs'   # fallback; the app searches all Steam libraries
-
 # voice: freq Hz, amp 0..1, dur ms, attack ms, decay ms (exp time constant, 0 = flat),
 #        delay ms, pan [L, R] or pan_from/pan_to (sweep), amp_to (linear ramp)
-from pbz_rules import RULES as DEFAULT_RULES   # Phantom Blade Zero rules, designed in pbz_rules.py
 from ww_rules import HINT_RULES, hint_enabled, RULES as WW_RULES         # Wuthering Waves rules (screen-read skill states)
-DEFAULT_CONFIG = {"enabled": True, "strength": 1.0, "log_dir": DEFAULT_LOG_DIR, "rules": DEFAULT_RULES}
+DEFAULT_CONFIG = {"enabled": True, "strength": 1.0, "log_dir": "", "rules": []}
 
 
 def load_config(root):
@@ -45,11 +33,11 @@ class EventTail:
     """Follow the newest events-*.tsv in log_dir, starting at its end (no replay of old events)."""
 
     def __init__(self, log_dir):
-        self.dir = pathlib.Path(log_dir); self.path = None; self.fh = None; self.buf = ''
+        self.dir = pathlib.Path(log_dir) if log_dir else None; self.path = None; self.fh = None; self.buf = ''
         self.next_check = 0.0
 
     def _newest(self):
-        files = sorted(self.dir.glob('events-*.tsv'), key=lambda p: p.stat().st_mtime) if self.dir.exists() else []
+        files = sorted(self.dir.glob('events-*.tsv'), key=lambda p: p.stat().st_mtime) if self.dir and self.dir.exists() else []
         return files[-1] if files else None
 
     def close(self):
@@ -91,9 +79,6 @@ def rule_matches(rule, kind, fn, detail):
     if any(s not in detail for s in rule.get('detail_has', [])):
         return False
     if any(s in detail for s in rule.get('detail_not', [])):
-        return False
-    # a perfect parry must not also match when it was really a perfect dodge
-    if kind == 'deflect' and '|dodge' in detail and '|dodge' not in ''.join(rule.get('detail_has', [])):
         return False
     return True
 
@@ -139,7 +124,7 @@ class LightHint:
 class EventFX:
     def __init__(self, cfg, log_dir=None):
         self.cfg = cfg; self.strength = float(cfg.get('strength', 1.0))
-        self.tail = EventTail(log_dir or cfg.get('log_dir') or DEFAULT_LOG_DIR)
+        self.tail = EventTail(log_dir or cfg.get('log_dir') or '')
         self.voices = []                       # [start_sample, voice dict, group]
         self.clock = 0                         # samples rendered so far
         self.native = {}                       # channel -> (gain, until_sample, priority); channels multiply

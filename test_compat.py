@@ -575,10 +575,10 @@ def test_stuck_guard():
     assert g.trigger('R', bow, 3.6) == bow and g.trigger('R', bow, 60.0) == bow   # resistance may stay forever
     assert g.trigger('R', vib, 61.0) == vib                             # a new vibration works again
     assert g.motors(80, 40, 0.0) == (80, 40) and g.motors(80, 40, 6.0) == (0, 0)
-    assert g.motors(90, 40, 6.1, A.PBZ_STUCK_MOTOR_S) == (90, 40)
-    assert g.motors(90, 40, 8.7, A.PBZ_STUCK_MOTOR_S) == (0, 0)
-    assert g.motors(0, 0, 9.0, A.PBZ_STUCK_MOTOR_S) == (0, 0)
-    assert g.motors(90, 40, 9.1, A.PBZ_STUCK_MOTOR_S) == (90, 40)                            # values change: the game is driving it
+    assert g.motors(90, 40, 6.1, 2.5) == (90, 40)
+    assert g.motors(90, 40, 8.7, 2.5) == (0, 0)
+    assert g.motors(0, 0, 9.0, 2.5) == (0, 0)
+    assert g.motors(90, 40, 9.1, 2.5) == (90, 40)                            # values change: the game is driving it
     step = A.HOP / A.RATE
     t = 100.0
     phase = 2 * np.pi * 97 * np.arange(A.HOP) / A.RATE
@@ -653,7 +653,7 @@ def test_silent_source_releases_audio_triggers(scene="游戏", suppress=False, r
 
     logs = []
     cfg = dict(app.DEFAULTS, mode='普通', capture='系统', speaker_mode='关闭', source_hint='loop',
-               pbz_fx=False, ww_fx=False, ww_vision=False, scene=scene, scenes={scene: {"suppress_background": suppress}})
+               ww_fx=False, ww_vision=False, scene=scene, scenes={scene: {"suppress_background": suppress}})
     if retry_release:
         cfg['trigger_mode'] = '关闭'
     runner = app.Runner(cfg, logs.append)
@@ -766,12 +766,11 @@ def test_audio_reset_and_failed_start_cleanup():
 def test_speaker_route_recovers_after_native_audio_goes_quiet():
     from ps5_haptics_app import speaker_route
 
-    assert speaker_route('特殊事件', False, False, True, False) == '游戏原生'
-    assert speaker_route('特殊事件', False, False, False, False) == '全部游戏声'
-    assert speaker_route('特殊事件', False, False, False, True) == '游戏接管'
-    assert speaker_route('特殊事件', True, False, False, False) == '静默'
-    assert speaker_route('特殊事件', False, True, False, False) == '特殊事件'
-    assert speaker_route('游戏原生', False, False, False, False) == '游戏原生'
+    assert speaker_route('特殊事件', False, True, False) == '游戏原生'
+    assert speaker_route('特殊事件', False, False, False) == '全部游戏声'
+    assert speaker_route('特殊事件', False, False, True) == '游戏接管'
+    assert speaker_route('特殊事件', True, False, False) == '静默'
+    assert speaker_route('游戏原生', False, False, False) == '游戏原生'
 
 
 def test_game_capture_never_falls_back_to_system_mix():
@@ -1033,27 +1032,27 @@ def test_proc_loopback_multi_pid_and_stickiness():
     import ps5_haptics_app as app
 
     # Launcher stub (29 MB parent) vs real UE5 game (13 GB child): must pick real game even if stub was prefer_pid.
-    matches = [(21892, 'PBZ.exe', 100), (17036, 'PBZ.exe', 21892)]
+    matches = [(21892, 'Sample.exe', 100), (17036, 'Sample.exe', 21892)]
     ws = {21892: 29 << 20, 17036: 13000 << 20}
-    assert plb._select_best_pid(matches, mem_fn=ws.get) == (17036, 'PBZ.exe')
-    assert plb._select_best_pid(matches, mem_fn=ws.get, prefer_pid=21892) == (17036, 'PBZ.exe')
+    assert plb._select_best_pid(matches, mem_fn=ws.get) == (17036, 'Sample.exe')
+    assert plb._select_best_pid(matches, mem_fn=ws.get, prefer_pid=21892) == (17036, 'Sample.exe')
     # Anti-cheat child where memory query is denied (None): still prefer child over unprotected stub.
-    assert plb._select_best_pid(matches, mem_fn={21892: 29 << 20, 17036: None}.get) == (17036, 'PBZ.exe')
+    assert plb._select_best_pid(matches, mem_fn={21892: 29 << 20, 17036: None}.get) == (17036, 'Sample.exe')
     # Equal-sized workers keep prefer_pid stable.
     workers = [(10, 'w.exe', 1), (20, 'w.exe', 1)]
     assert plb._select_best_pid(workers, mem_fn={10: 50 << 20, 20: 50 << 20}.get, prefer_pid=10) == (10, 'w.exe')
 
-    # ProcSource.select must not ping-pong between 'pbz.exe' (foreground) and 'PBZ.exe' (stub) on focus loss.
-    fg_seq = iter([(17036, 'pbz.exe'), None, (21892, 'PBZ.exe'), (17036, 'pbz.exe')])
+    # ProcSource.select must not ping-pong between 'sample.exe' (foreground) and 'Sample.exe' (stub) on focus loss.
+    fg_seq = iter([(17036, 'sample.exe'), None, (21892, 'Sample.exe'), (17036, 'sample.exe')])
     src = plb.ProcSource(queue.Queue(), lambda _m: None, threading.Event(), lambda _t: next(fg_seq))
     with patch.object(plb, '_pid_alive', side_effect=lambda p: p == 17036), \
          patch.object(plb, '_process_ws_bytes', side_effect=lambda p: ws.get(p, 0)), \
          patch.object(plb, 'find_pid', side_effect=AssertionError('must not rescan snapshot while current pid is alive')):
-        cur = src.select(('game', ('pbz.exe',)), None, False)
-        assert cur == (17036, 'pbz.exe')
-        assert src.select(('game', ('pbz.exe',)), cur, True) == (17036, 'pbz.exe')  # transient None
-        assert src.select(('game', ('pbz.exe',)), cur, True) == (17036, 'pbz.exe')  # small stub dialog focus
-        assert src.select(('game', ('pbz.exe',)), cur, True) == (17036, 'pbz.exe')
+        cur = src.select(('game', ('sample.exe',)), None, False)
+        assert cur == (17036, 'sample.exe')
+        assert src.select(('game', ('sample.exe',)), cur, True) == (17036, 'sample.exe')  # transient None
+        assert src.select(('game', ('sample.exe',)), cur, True) == (17036, 'sample.exe')  # small stub dialog focus
+        assert src.select(('game', ('sample.exe',)), cur, True) == (17036, 'sample.exe')
 
 
 def test_proc_hot_reattach_and_stick_coalescing():
@@ -1097,8 +1096,8 @@ def test_proc_hot_reattach_and_stick_coalescing():
         def close(self):
             closed.append(self.pid)
 
-    src = plb.ProcSource(q, lambda _m: None, stop, lambda _t: (777, 'pbz.exe'))
-    src.request = ('game', ('pbz.exe',))
+    src = plb.ProcSource(q, lambda _m: None, stop, lambda _t: (777, 'sample.exe'))
+    src.request = ('game', ('sample.exe',))
     with patch.object(plb, 'ProcessLoopback', FakePL), \
          patch.object(plb, '_pid_has_audio', side_effect=lambda _p: has_audio_flag[0]), \
          patch.object(plb, '_pid_alive', return_value=True), \
@@ -1108,7 +1107,7 @@ def test_proc_hot_reattach_and_stick_coalescing():
 
     assert len(created) == 2 and len(closed) == 2
     assert src.reattach == 1
-    assert all(k == (('game', ('pbz.exe',)), 777) for k in keys_seen)
+    assert all(k == (('game', ('sample.exe',)), 777) for k in keys_seen)
     assert not q.empty()
 
     # 2) VirtualDualSense: stick-only updates coalesce <2 ms, button/trigger changes flush at once.
@@ -1252,7 +1251,7 @@ def test_v2330_speaker_stability():
     # 3) Runner in 原生透传 does NOT spam hid.enable_speaker every 5 s, but re-asserts on HID reopen.
     logs = []
     cfg = dict(app.DEFAULTS, mode='原生透传', capture='系统', speaker_mode='全部游戏声', source_hint='loop',
-               pbz_fx=False, ww_fx=False, ww_vision=False, record_native=False)
+               ww_fx=False, ww_vision=False, record_native=False)
     runner = app.Runner(cfg, logs.append)
     clock = [100.0]
 
@@ -1367,7 +1366,7 @@ def test_v2331_ps_screenshot():
     # 4) Runner in 原生透传 intercepts PS button and triggers screenshot only when ps_screenshot=True.
     for enabled in (True, False):
         cfg = dict(app.DEFAULTS, mode='原生透传', capture='系统', speaker_mode='关闭', source_hint='loop',
-                   pbz_fx=False, ww_fx=False, ww_vision=False, record_native=False,
+                   ww_fx=False, ww_vision=False, record_native=False,
                    ps_screenshot=enabled, ps_screenshot_mode='Steam (F12)')
         runner = app.Runner(cfg, lambda _m: None)
         clock_r = [100.0]
@@ -1502,7 +1501,7 @@ def test_v2332_free_button_mapping_and_key_output():
 
     # 4) Live hot-reload of button_map in Runner without restart, plus auto-release on stop.
     cfg = dict(app.DEFAULTS, mode='原生透传', capture='系统', speaker_mode='关闭', source_hint='loop',
-               pbz_fx=False, ww_fx=False, ww_vision=False, record_native=False,
+               ww_fx=False, ww_vision=False, record_native=False,
                button_map={'mute': 'cross'})
     runner = app.Runner(cfg, lambda _m: None)
     clock_r = [100.0]
@@ -1658,7 +1657,7 @@ def test_v2333_speaker_edge_and_manual_gain():
     logs = []
     cfg = dict(app.DEFAULTS, mode='原生透传', capture='系统', speaker_mode='全部游戏声',
                speaker_volume=0.5, speaker_gain=2.0, volume_comp=True, voice_gate=False,
-               source_hint='loop', pbz_fx=False, ww_fx=False, ww_vision=False, record_native=False)
+               source_hint='loop', ww_fx=False, ww_vision=False, record_native=False)
     runner = app.Runner(cfg, logs.append)
     clock = [100.0]
 
@@ -2170,7 +2169,7 @@ def test_trigger_short_write():
     assert not h.set_triggers(off, off)
 
 
-def test_v2339_vision_contract():
+def test_v240_vision_contract():
     import ast
     from unittest.mock import Mock, patch
     import about
@@ -2179,11 +2178,11 @@ def test_v2339_vision_contract():
     import selfcheck
     import ui_scifi as ui
 
-    assert about.VERSION == '2.3.39'
+    assert about.VERSION == '2.4.0'
     defaults = dict(ww_capture_backend='auto', ww_hdr_mode='auto', ww_hdr_ui_nits=0,
                     ww_window_guard=True, ww_menu_guard=True, ww_renodx_auto=True,
-                    ww_hdr_drop_recovery=True, ww_concerto_fx=False, ww_boss_fx=False,
-                    ww_combat_detection=False, ww_freeze_compensation=False, ww_lightbar_hint=False,
+                    ww_hdr_drop_recovery=True, ww_concerto_fx=True, ww_boss_fx=True,
+                    ww_combat_detection=True, ww_freeze_compensation=True, ww_lightbar_hint=True,
                     speaker_suppress_music=False, input_edge_trace=False)
     assert len(defaults) == 14
     for key, value in defaults.items():
@@ -2220,7 +2219,7 @@ def test_v2339_vision_contract():
                 assert {k: v.get() for k, v in variables.items()} == defaults
                 bad_vars = ui.vision_vars({'ww_window_guard': 'abc', 'ww_concerto_fx': 'bad'})
                 assert bad_vars['ww_window_guard'].get() is True
-                assert bad_vars['ww_concerto_fx'].get() is False
+                assert bad_vars['ww_concerto_fx'].get() is True
                 assert ui.vision_status(({}, 0, '', {'bound': True}))
 
                 def descendants(widget):
@@ -2288,7 +2287,7 @@ def test_v2339_vision_contract():
 
 
 if __name__ == '__main__':
-    test_v2339_vision_contract()
+    test_v240_vision_contract()
     test_trigger_short_write()
     test_silent_source_releases_audio_triggers(retry_release=True)
     test_silent_source_releases_audio_triggers(reconnect=True)

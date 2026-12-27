@@ -1,13 +1,4 @@
-"""Wuthering Waves (鸣潮) event rules + trigger state, same perception principles as pbz_rules.py.
-
-Layout (DualSense): L2 = Echo (声骸), R2 = Resonance Liberation (大招).
-The triggers TELL the player what is ready: with a skill ready its trigger becomes a "gun"
-trigger (resistance, then a click) and - in 原生透传 - the game only sees the press once the
-trigger passes that click (gate threshold, raw 0..255). On cooldown the trigger is free and
-passes through unchanged. Casting gives a kick on that trigger, a grip cue, and for the big
-moments the grips get their own cue. The controller speaker is NOT event-driven here (screen
-reading could not time the moments reliably) - it plays the game's sound as in 原声.
-"""
+"""鸣潮画面事件与技能就绪扳机规则。原生效果优先，空闲侧由技能状态或释放事件接管。"""
 from ds_hid import effect_weapon
 
 R_HAND = [0.5, 1.0]
