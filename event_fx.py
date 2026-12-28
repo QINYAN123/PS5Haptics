@@ -88,6 +88,8 @@ class LightHint:
     COLORS = {
         'concerto_ready': (32, 145, 119),
         'boss_enter': (144, 56, 32),
+        'resonance_enhanced_ready': (242, 188, 46),
+        'special_skill_ready': (42, 212, 240),
         'mech_enter': (56, 156, 224),
         'mech_flight': (36, 208, 214),
         'mech_overclock': (220, 48, 72),

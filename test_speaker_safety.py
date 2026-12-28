@@ -44,6 +44,50 @@ class SpeakerTests(unittest.TestCase):
             self.assertLessEqual(np.max(np.abs(y)), ceiling + 1e-6)
             self.assertLess(np.max(np.abs(y[-2400:])), 1e-8)
 
+    def test_delayed_limiter_survives_period_reset(self):
+        guard = SpeakerSafety()
+        pulse = 6 * np.sin(2 * np.pi * 1000 * np.arange(guard.delay) / 48000)
+        guard.process(pulse, source='cue')
+        old = guard.by_source['cue']
+        previous = guard.limited_samples
+        guard.reset_period_stats()
+        guard.process(np.zeros(guard.delay), source='voice')
+        entry = guard.by_source['cue']
+        self.assertIsNot(entry, old)
+        self.assertGreater(entry['limited'], 0)
+        self.assertEqual(entry['limited'], guard.limited_samples - previous)
+        self.assertLess(entry['min_gain'], 1.)
+        self.assertEqual(guard.by_source['voice']['limited'], 0)
+        self.assertIn('cue', guard.stats_summary())
+
+    def test_cue_tail_is_not_charged_to_silent_default(self):
+        for block in (37, 480):
+            with self.subTest(block=block):
+                guard = SpeakerSafety()
+                x = 4 * np.sin(2 * np.pi * 1000 * np.arange(block * 60) / 48000)
+                for i in range(0, len(x), block):
+                    guard.process(x[i:i + block], source='cue')
+                self.assertLess(guard.gain, .95)
+                for k in range(50):
+                    quiet = np.full(block, 0. if k % 2 else 1e-4)
+                    guard.process(quiet)
+                entry = guard.by_source['default']
+                self.assertEqual(entry['samples'], block * 50)
+                self.assertEqual(entry['limited'], 0)
+                self.assertEqual(entry['min_gain'], 1.)
+                self.assertGreater(guard.by_source['cue']['limited'], 0)
+                self.assertEqual(guard.limited_samples, guard.by_source['cue']['limited'])
+
+    def test_only_non_silent_samples_count_within_one_route(self):
+        guard = SpeakerSafety(headset=True)
+        block = np.zeros(480)
+        block[::8] = 4.
+        for _ in range(4):
+            guard.process(block, source='cue')
+        guard.process(np.zeros(480))
+        self.assertEqual(guard.by_source['cue']['limited'], 4 * 60)
+        self.assertEqual(guard.by_source['default']['limited'], 0)
+
     def test_block_boundaries_do_not_change_sound(self):
         x = np.random.default_rng(4).normal(0, 2, 30000)
         np.testing.assert_allclose(stream(x, 137), stream(x, 960), atol=1e-7)

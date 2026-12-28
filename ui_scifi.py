@@ -850,6 +850,9 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         'ww_bike_swap': tk.BooleanVar(value=cfg.get('ww_bike_swap', True)),
         'ww_bike_audio': tk.BooleanVar(value=cfg.get('ww_bike_audio', True)),
         'ww_mech_fx': tk.BooleanVar(value=cfg.get('ww_mech_fx', True)),
+        'ww_combat_fx': tk.BooleanVar(value=cfg.get('ww_combat_fx', True)),
+        'ww_resonance_fx': tk.BooleanVar(value=cfg.get('ww_resonance_fx', True)),
+        'auto_unmute_pad': tk.BooleanVar(value=cfg.get('auto_unmute_pad', True)),
         'ww_speaker_chime': tk.BooleanVar(value=cfg.get('ww_speaker_chime', True)),
         'ww_speaker_voice': tk.BooleanVar(value=cfg.get('ww_speaker_voice', True)),
         'ww_click_gate': tk.BooleanVar(value=cfg.get('ww_click_gate', True)), 'game_profiles': tk.BooleanVar(value=cfg.get('game_profiles', True)), 'capture': tk.StringVar(value=cfg.get('capture', '自动')), 'speaker_scene': tk.BooleanVar(value=cfg.get('speaker_scene', True)),
@@ -994,6 +997,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     def test():
         if running():
             msgs.put('请先停止再测试握把触感。'); return
+        collect()
         threading.Thread(target=lambda: msgs.put(test_fn()), daemon=True).start()
 
     # ---- header
@@ -1449,15 +1453,19 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         return pnl
 
     p = module('鸣潮', 'WUTHERING WAVES', GREEN, '鸣潮（Client-Win64-Shipping.exe）在前台时自动生效。读屏幕识别技能状态，不注入、不修改游戏。')
-    Toggle(p.body, '鸣潮专属调校', V['game_profiles'], '在前台时自动切换：原生震动降到 60%、握把风格改为细节丰富', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
+    Toggle(p.body, '鸣潮专属调校', V['game_profiles'], '《鸣潮》在前台时，自动启用战斗调校和「细节丰富」握把风格。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '鸣潮自适应扳机', V['ww_vision'], '默认开启。优先透传鸣潮 4.0 原生扳机，保留完整行程，仅增强空闲侧。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '按技能图标就绪', V['ww_skill_icons'], '默认识别声骸和大招图标及冷却。技能就绪时，空闲侧出现咔哒阻力。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '鸣潮识别对照记录', V['ww_skill_shadow'], '在日志记录新模型和现有技能判定的分歧。配合「按技能图标就绪」使用，重启触感引擎生效。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '科考摩托 R1／R2 互换', V['ww_bike_swap'], '原生透传识别到科考摩托的 R1 加速提示时，实体 R2 加速，实体 R1 执行原 R2 动作。离开摩托界面恢复。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '摩托氮气随声音增加阻力', V['ww_bike_audio'], '使用鸣潮进程声音的 45–140 Hz 低频调节 R2 阻力。没有进程声音时使用基础阻力。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
-    Toggle(p.body, '隧铠增强适配', V['ww_mech_fx'], '识别鸣潮 4.0 隧铠地面、超频和飞行模态，提供独立握把、灯条与扳机反馈（原生扳机优先，停用摩托换键）。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
-    Toggle(p.body, '技能提示音', V['ww_speaker_chime'], '大招就绪、声骸就绪、协奏满环与隧铠切态时，通过手柄扬声器播放清脆提示音。平时保持静音。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
-    Toggle(p.body, '释放后台词', V['ww_speaker_voice'], '「特殊事件」模式下，大招、声骸与共鸣回路释放后短暂开启人声窗口，将角色台词送到手柄扬声器。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
+    Toggle(p.body, '隧铠增强适配', V['ww_mech_fx'], '稳定识别地面、超频和飞行三态。攻击、推进和飞行引擎实时反馈到握把；扳机随模式变化，游戏原生效果优先。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
+    Toggle(p.body, '战斗打击感增强', V['ww_combat_fx'],
+           '普通战斗中结合按键与瞬间打击声，让普攻命中、极限闪避和弹刀的手感更清晰。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
+    Toggle(p.body, '共鸣技能与强化 E / R1 适配', V['ww_resonance_fx'],
+           '识别共鸣技能、发光或换形的强化 E（如龙喷），以及右侧 R1 特殊技能。每种技能都有独立的握把震动和扬声器音效。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
+    Toggle(p.body, '技能提示音', V['ww_speaker_chime'], '平时静音。大招、声骸或回路释放时，强化共鸣技能（如龙喷）或 R1 特殊技能解锁、释放时，手柄扬声器会播放专属提示音。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
+    Toggle(p.body, '释放后台词', V['ww_speaker_voice'], '「特殊事件」模式下，大招、声骸、回路、强化 E 或 R1 特殊技能释放后，仅短暂播放识别到的游戏角色台词。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '扳机按到咔哒点才释放', V['ww_click_gate'], '技能就绪时，扳机要按过咔哒点游戏才收到按键，不会误放技能（仅原生透传）', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '鸣潮事件特调', V['ww_fx'], '默认开启。大招、声骸和共鸣回路特殊技追加握把反馈，原生触感直连时仍保留。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
 
@@ -1808,6 +1816,8 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         fr = tk.Frame(pnl.body, bg=PANEL); fr.pack(fill='x', pady=(px(8), 0))
         tk.Label(fr, text='输出到', bg=PANEL, fg=TEXT, font=(ZH, 10), width=6 if i18n.LANG == 'zh' else 10, anchor='w').pack(side='left')
         Segmented(fr, sv['speaker_output'], ('扬声器', '耳机孔'), cell=124, color=BLUE, rec='扬声器').pack(side='left')
+        Toggle(pnl.body, '自动修复手柄静音与音量', V['auto_unmute_pad'],
+               '开启后在打开音频设备及运行中自动检查，若 Windows 将 DualSense 静音或调低音量，自动恢复到 100%，不改主音箱或耳机；关闭后不再自动调整。', color=BLUE, wrap=820).pack(fill='x', pady=px(4))
         Toggle(pnl.body, VISION_SWITCHES['speaker_suppress_music'], V['speaker_suppress_music'],
                color=BLUE).pack(fill='x', pady=(px(8), 0))
         Slider(pnl.body, '扬声器音量', sv['speaker_volume'], 0, 100, color=BLUE).pack(fill='x', pady=(px(8), 0))
@@ -1815,7 +1825,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
                hint='默认 1.5x；偏小可调高（最高 8.0x），偏大或爆音可调低', fmt=lambda v: f'{v / 100:.1f}x').pack(fill='x', pady=(px(4), 0))
         tk.Label(pnl.body, justify='left', anchor='w', bg=PANEL, fg=DIM, font=(ZH, 9), wraplength=px(900), text=(
             '已取消人工 EQ 和锁死高倍自动增益，并针对普通版与 Edge 精英手柄分别做硬件安全限幅防爆音。\n'
-            '仅技能提示音：平时静音，仅在技能就绪或隧铠切态时播放提示音；特殊事件：平时静音，优先透传游戏原生扬声器音效，并支持技能提示音与释放后台词窗口。\n'
+            '仅技能提示音：平时静音，在技能就绪、释放或隧铠切态时播放提示音；特殊事件：平时静音，优先透传游戏原生扬声器音效，并支持技能提示音与释放后台词窗口。\n'
             '全部游戏声：播放完整游戏声音。音量增益默认 1.5x，爆音可调低。手柄插了耳机时从耳机出声。')).pack(fill='x', pady=(px(8), 0))
         pnl = Panel(f, '操作触感', 'CONTROLS', accent=GREEN); pnl.pack(fill='x', pady=(0, px(10)))
         grid = tk.Frame(pnl.body, bg=PANEL); grid.pack(fill='x')

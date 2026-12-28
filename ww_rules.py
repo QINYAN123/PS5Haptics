@@ -26,7 +26,7 @@ HINT_RULES = {
         'kind': 'ww', 'name': 'mech_enter', 'fn_has': ['mech_enter'],
         'cooldown': 600, 'group': 'ww_mech', 'priority': 40,
         'grip': [dict(freq=135, dur=32, amp=.58, attack=2, decay=14, pan=[1.0, 1.0]),
-                 dict(freq=68, dur=115, delay=58, amp=.68, attack=3, decay=48, pan=[1.0, 1.0])]},
+                 dict(freq=68, dur=138, delay=48, amp=.76, attack=3, decay=48, pan=[1.0, 1.0])]},
     'mech_exit': {
         'kind': 'ww', 'name': 'mech_exit', 'fn_has': ['mech_exit'],
         'cooldown': 400, 'group': 'ww_mech', 'priority': 30,
@@ -39,15 +39,44 @@ HINT_RULES = {
         'kind': 'ww', 'name': 'mech_overclock', 'fn_has': ['mech_overclock'],
         'cooldown': 1000, 'group': 'ww_mech', 'priority': 50,
         'grip': [dict(freq=195, dur=28, amp=.56, attack=1, decay=11, pan=L_HAND),
-                 dict(freq=235, dur=34, delay=66, amp=.66, attack=1, decay=14, pan=R_HAND)]},
+                 dict(freq=235, dur=34, delay=66, amp=.68, attack=1, decay=14, pan=R_HAND),
+                 dict(freq=64, dur=135, delay=38, amp=.50, attack=6, decay=62)]},
 }
 
 
+# 精确区分强化施法与普通施法；事件引擎的 detail_has 按子串而非等值匹配。
+_SKILLS = {
+    'resonance_enhanced_ready': ('resonance', 'enhanced_ready', 700,
+        [dict(freq=150, dur=30, amp=.36, attack=2, decay=13, pan=L_HAND),
+         dict(freq=205, dur=35, delay=72, amp=.40, attack=2, decay=17, pan=R_HAND)]),
+    'resonance_enhanced_cast': ('resonance', 'enhanced_cast', 600,
+        [dict(freq=172, dur=40, amp=.84, attack=2, decay=19),
+         dict(freq=95, freq_to=57, dur=340, amp=.77, delay=26, attack=6, decay=155)]),
+    'resonance_cast': ('resonance', 'cast', 450,
+        [dict(freq=110, freq_to=88, dur=86, amp=.60, attack=3, decay=38)]),
+    'special_skill_ready': ('special_skill', 'ready', 650,
+        [dict(freq=140, dur=28, amp=.33, attack=2, decay=13),
+         dict(freq=205, dur=34, delay=60, amp=.39, attack=2, decay=17, pan=R_HAND)]),
+    'special_skill_cast': ('special_skill', 'cast', 600,
+        [dict(freq=178, dur=36, amp=.78, attack=2, decay=15, pan=R_HAND),
+         dict(freq=82, freq_to=57, dur=300, delay=20, amp=.70, attack=5, decay=125)]),
+}
+for _name, (_fn, _detail, _cd, _grip) in _SKILLS.items():
+    HINT_RULES[_name] = dict(name=_name, kind='ww', fn_has=[_fn], detail_has=[_detail],
+                             group='ww_' + _fn, priority=65 if 'cast' in _detail else 25,
+                             cooldown=_cd, grip=_grip)
+HINT_RULES['resonance_cast']['detail_not'] = ['enhanced']
+HINT_RULES['resonance_enhanced_cast']['trigger'] = dict(side='R', effect='vibration', amp=3, freq=38, ms=85)
+
+
 def mech_enabled(cfg, name):
-    return name in MECH_RULE_NAMES and bool(cfg.get('ww_mech_fx', True))
+    # 主程序显式传入默认开启的机甲开关；独立事件引擎若未配置机甲，不抢占通用提示。
+    return name in MECH_RULE_NAMES and bool(cfg.get('ww_mech_fx', False))
 
 
 def hint_enabled(cfg, name):
+    if name in _SKILLS:
+        return bool(cfg.get('ww_resonance_fx', True))
     if name in MECH_RULE_NAMES:
         return mech_enabled(cfg, name)
     if name == 'concerto_ready':
@@ -58,8 +87,8 @@ def hint_enabled(cfg, name):
 RULES = [
     {"name": "大招释放", "kind": "ww", "fn_has": ["liberation"], "detail_has": ["cast"], "cooldown": 0,
      "group": "ww_liberation", "priority": 90,
-     "grip": [{"freq": 200, "amp": 0.9, "dur": 30, "attack": 1, "decay": 12, "pan": [1, 1]},
-              {"freq": 70, "freq_to": 40, "amp": 1.0, "dur": 520, "attack": 8, "decay": 260, "pan": [1, 1]}],
+     "grip": [{"freq": 185, "amp": 0.94, "dur": 34, "attack": 1, "decay": 12, "pan": [1, 1]},
+              {"freq": 70, "freq_to": 40, "amp": 1.0, "dur": 540, "attack": 8, "decay": 275, "pan": [1, 1]}],
      "native_gain": 0.6, "native_ms": 600,
      "trigger": {"side": "R", "effect": "vibration", "amp": 8, "freq": 30, "ms": 420}},
     {"name": "共鸣回路释放", "kind": "ww", "fn_has": ["forte"], "detail_has": ["release"], "cooldown": 1000,

@@ -354,7 +354,15 @@ class CaptureHealth(unittest.TestCase):
             raise queue.Empty
         def foreground(*args):
             return 'a.exe' if now[0] < 101 else 'b.exe'
+        order = []
+        stale.close.side_effect = lambda: order.append('close')
+        guard, combat = Mock(), Mock()
+        guard.poll.return_value = None
+        guard.invalidate.side_effect = lambda: order.append('invalidate')
+        combat.reset.side_effect = lambda: order.append('reset')
         with TemporaryDirectory() as tmp, patch.object(app, 'ROOT', Path(tmp)), \
+                patch.object(app, 'DualSenseEndpointGuard', return_value=guard), \
+                patch.object(app, 'WWCombatHaptics', return_value=combat), \
                 patch.object(app, 'find_path', return_value=(b'p', 0x0ce6)), patch.object(app, 'DualSenseHID', return_value=hid), \
                 patch.object(app, 'Isolation', return_value=iso), patch.object(app, 'VirtualDualSense') as host, \
                 patch.object(runner, '_open_audio', side_effect=[(None, src, Mock(), stale), (None, src, Mock(), out)]) as opened, \
@@ -367,6 +375,8 @@ class CaptureHealth(unittest.TestCase):
         self.assertFalse(any('出错' in msg or '处理暂停了' in msg for msg in logs), logs)
         self.assertTrue(any('最长处理时间 0 ms' in msg and '峰值 0.42' in msg and '限幅衰减采样' in msg for msg in logs))
         self.assertEqual(opened.call_count, 2)
+        self.assertLess(order.index('invalidate'), order.index('close'))
+        self.assertLess(order.index('reset'), order.index('close'))
         iso.open.assert_called_once()
         self.assertTrue(iso.close.called)
         host.assert_not_called()

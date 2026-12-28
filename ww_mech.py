@@ -10,8 +10,9 @@ from PIL import Image
 from ds_hid import effect_zones
 from ww_bike import hud_feature
 
-MECH_HUD_TTL = 0.45
-MECH_LOSS_CONFIRM_TTL = 2.5
+MECH_HUD_TTL = 1.8
+WEAK_CONTINUE_MAX_S = 3.0
+MECH_LOSS_CONFIRM_TTL = 3.2
 
 # 3840x2160 基准下的 HUD 检测框，全部位于 WWVision.region (2221, 1220, 3722, 2050) 内。
 MECH_BOXES = {
@@ -128,6 +129,7 @@ class MechHud:
         self._enter_streak = self._overclock_streak = 0
         self._last_mode = 'other'
         self._last_seen = None
+        self._last_strong_at = -float("inf")
 
     def _exit_locked(self):
         if self.confirmed:
@@ -178,15 +180,25 @@ class MechHud:
         r1_ground = self._score_crop(r1_crop, 'r1_ground')
         r1_flight = self._score_crop(r1_crop, 'r1_flight')
 
+        # 战斗特效会改变顶部图标；普通角色特征低时，独立的侧槽可作正证据。
+        not_norm = top_norm < 0.40
         top_ok = top_mech >= 0.55 and top_mech > top_norm + 0.15
-        flight_hit = top_ok and (l2_flight >= 0.55 or r1_flight >= 0.55)
-        ground_hit = top_ok and not flight_hit and (l2_ground >= 0.55 or r1_ground >= 0.55)
+        strong_flight = not_norm and (l2_flight >= 0.72 or r1_flight >= 0.72 or
+                                       (l2_flight >= 0.55 and r1_flight >= 0.55))
+        strong_ground = not_norm and not strong_flight and (l2_ground >= 0.75 or r1_ground >= 0.75)
+        flight_hit = (top_ok and (l2_flight >= 0.55 or r1_flight >= 0.55)) or strong_flight
+        ground_hit = not flight_hit and ((top_ok and (l2_ground >= 0.55 or r1_ground >= 0.55)) or strong_ground)
         top_only = top_mech >= 0.72 and top_mech > top_norm + 0.30 and not flight_hit and not ground_hit
-
-        burst = ground_hit and r2_burst_ratio(r2_crop) >= R2_BURST_THRESHOLD
+        clear_normal = top_norm >= 0.65 and top_mech < 0.35 and max(l2_ground, l2_flight, r1_flight) < 0.45
+        # 紫环仅能延续已确认的模态，不能凭一片紫光从普通角色进入机甲。
+        ratio = r2_burst_ratio(r2_crop) if not_norm or ground_hit else 0.0
+        continued = not_norm and (ratio >= 0.055 or max(l2_ground, l2_flight, r1_flight) >= 0.55)
+        burst = ground_hit and ratio >= R2_BURST_THRESHOLD
         with self._lock:
             if token is not self._pending_frame:
                 return
+            if top_ok or strong_flight or strong_ground:
+                self._last_strong_at = now
             if ground_hit:
                 if burst:
                     self._overclock_streak += 1
@@ -199,7 +211,7 @@ class MechHud:
                 raw_mode = 'flight'
             elif ground_hit:
                 raw_mode = 'overclock' if self._overclock_streak >= 2 else 'ground'
-            elif top_only:
+            elif top_only or (self.confirmed and continued and now - self._last_strong_at <= WEAK_CONTINUE_MAX_S):
                 raw_mode = self._last_mode if self._last_mode in ('ground', 'overclock', 'flight') else 'ground'
             else:
                 raw_mode = 'other'
@@ -225,13 +237,13 @@ class MechHud:
                         self._events.append(('ww', 'mech_overclock', 'ready'))
             else:
                 self._enter_streak = 0
-                if top_norm >= 0.65 and top_mech < 0.35:
+                if clear_normal:
                     self._exit_locked()
 
     def snapshot(self, now):
         """只读短租约；扳机释放不等同于确认退出。"""
         with self._lock:
-            return self.state if now < self.state[1] else ('other', 0.0)
+            return self.state if self.confirmed and now < self.state[1] else ('other', 0.0)
 
     def expire_if_lost(self, now):
         """确认长时间失联时，仅发一次退出事件。"""

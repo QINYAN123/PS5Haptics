@@ -102,15 +102,14 @@ def _dualsense_endpoint_flags():
             comtypes.CoUninitialize()
 
 
-def _endpoint_flags(dev, ep_name):
-    """查询单个 DualSense 端点的 (is_virtual_usbip, is_edge) 标志。"""
+def _audio_parent_chain(dev):
+    """读取该音频端点的 PnP 上级设备链；未完成枚举时不猜测设备身份。"""
     from ctypes import byref, create_unicode_buffer, c_uint32, c_wchar_p
     cfg = ctypes.windll.cfgmgr32
-    is_edge = 'edge' in ep_name.lower()
     try:
         dev_id = dev.GetId()
     except Exception:
-        return (None, is_edge)
+        return ()
     inst_id = f'SWD\\MMDEVAPI\\{dev_id}'
     chain = [inst_id]
     dn = c_uint32()
@@ -124,7 +123,13 @@ def _endpoint_flags(dev, ep_name):
                 break
             chain.append(buf.value)
             dn = par
-    up = [s.upper() for s in chain]
+    return tuple(s.upper() for s in chain)
+
+
+def _endpoint_flags(dev, ep_name):
+    """按设备链识别虚拟手柄及 Edge；未确定的物理身份返回 None。"""
+    is_edge = 'edge' in ep_name.lower()
+    up = _audio_parent_chain(dev)
     is_virtual = _classify_audio_parent(up)
     is_edge = is_edge or any('PID_0DF2' in s for s in up)
     return (is_virtual, is_edge)
@@ -195,7 +200,7 @@ class HapticOut:
     MAX_FRAMES = 6720
     FADE_FRAMES = 144
 
-    def __init__(self, p=None, name=None, edge=False, prefer_edge=None):
+    def __init__(self, p=None, name=None, edge=False, prefer_edge=None, auto_unmute=True, start_guard=True):
         # Own the PortAudio instance when none is passed, and always terminate it in close():
         # a leaked instance initialised on a finished thread breaks every later WASAPI open.
         self.own = p is None
@@ -222,6 +227,18 @@ class HapticOut:
             self.stream = pa_open(self.p, format=pa.paFloat32, channels=4, rate=RATE, output=True,
                                   output_device_index=self.dev['index'], frames_per_buffer=480,
                                   stream_callback=self._callback)
+            # 流打开后本进程会话才存在；守卫故障不能使打开成功的流失效。
+            self.endpoint_fix = None
+            self.endpoint_guard = None
+            if auto_unmute:
+                try:
+                    from ds_endpoint_guard import DualSenseEndpointGuard, ensure_dualsense_ready
+                    self.endpoint_fix = ensure_dualsense_ready(self.dev['name'])
+                    if start_guard:
+                        self.endpoint_guard = DualSenseEndpointGuard()
+                        self._guard_poll_at = time.monotonic() + 3.0
+                except Exception as exc:
+                    self.endpoint_guard_error = str(exc)
         except Exception:
             if self.own:
                 pa_end(self.p)
@@ -349,6 +366,15 @@ class HapticOut:
             time.sleep(0.005)
 
     def check_callback(self):
+        # 调用者是音频生产线程，不是 PortAudio 回调；COM 枚举只在守卫线程做。
+        guard = getattr(self, 'endpoint_guard', None)
+        if guard is not None:
+            now = time.monotonic()
+            if now >= self._guard_poll_at:
+                self._guard_poll_at = now + 0.2
+                fix = guard.poll(now, self.dev['name'])
+                if fix is not None:
+                    self.endpoint_fix = fix
         # PortAudio 仍可报告活动，但正常静音时回调也应持续推进。
         if self.stream is not None and self.failure is None and time.monotonic() - self._last_cb > 1.5:
             self.failure = OSError('手柄音频输出回调超时')
@@ -381,6 +407,10 @@ class HapticOut:
         self._push_frames(buf)
 
     def close(self):
+        guard = getattr(self, 'endpoint_guard', None)
+        if guard is not None:
+            guard.close()
+            self.endpoint_guard = None
         if self.stream is not None:
             try:
                 if self.failure is None:
@@ -397,9 +427,9 @@ class HapticOut:
             self.own = False
 
 
-def test_burst():
+def test_burst(auto_unmute=True):
     """Left low thump, right high tick, then a 'perfect parry' double click on both."""
-    out = HapticOut()
+    out = HapticOut(auto_unmute=auto_unmute)
     t = np.arange(RATE) / RATE
     def tone(hz, dur, decay):
         n = int(dur * RATE); x = np.sin(2 * np.pi * hz * t[:n]) * np.exp(-t[:n] / decay)

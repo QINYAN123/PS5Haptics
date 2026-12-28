@@ -368,6 +368,95 @@ class TestScene(TestCase):
         self.assertFalse(v._menu_badge_suppressed)
         self.assertTrue(v.states(5.5)['liberation'])
 
+    def test_liberation_survives_badge_arbitration_then_black_and_flat(self):
+        from ps5_haptics_app import _voice_window_allowed
+        v = self.badge_fixture()
+        v.poll()
+        v.physical_presses[1] = 2.18
+        self.labels[:] = [''] * 4
+        v.refresh_badges_after = 2.2
+        self.tick(13, 2.2)
+        self.assertAlmostEqual(v._liberation_cinematic_until, 4.4)
+        for fid, t in enumerate((2.6, 3., 3.3), 14):
+            self.tick(fid, t)
+            self.assertFalse(v._menu_badge_suppressed)
+            self.assertNotEqual(v.scene, Scene.MENU_SUPPRESSED)
+        self.image.fill(0)
+        self.tick(17, 3.4)
+        self.tick(18, 3.5)
+        self.assertTrue(_voice_window_allowed(v, 3.5, True, False))
+        self.assertFalse(_voice_window_allowed(v, 3.5, False, False))
+        self.assertFalse(_voice_window_allowed(v, 3.5, True, True))
+        self.image.fill(38)
+        self.tick(19, 4.39)
+        self.assertTrue(_voice_window_allowed(v, 4.39, True, False))
+        self.assertEqual(v.poll().count(('ww', 'liberation', 'cast')), 1)
+        self.tick(20, 4.41)
+        self.assertEqual(v.scene, Scene.MENU_SUPPRESSED)
+        self.assertFalse(_voice_window_allowed(v, 4.41, True, False))
+
+    def test_black_cast_cancelled_by_wheel_switch_reset_or_focus_loss(self):
+        from ps5_haptics_app import _voice_window_allowed
+        for stop in ('wheel', 'switch', 'reset', 'focus'):
+            with self.subTest(stop=stop):
+                self.setUp()
+                v = self.badge_fixture()
+                v.poll()
+                v.physical_presses[1] = 2.15
+                self.image.fill(0)
+                self.tick(13, 2.2)
+                self.image.fill(35)
+                self.tick(14, 2.4)
+                self.assertTrue(v.cinematic_active(2.4))
+                if stop == 'wheel':
+                    v.notify_hat(6, 2.41)
+                    self.assertFalse(_voice_window_allowed(v, 2.8, True, False))
+                elif stop == 'switch':
+                    v.notify_hat(2, 2.5)
+                elif stop == 'reset':
+                    v.reset_input_state()
+                else:
+                    self.tracker.poll.return_value = replace(self.window, foreground=False)
+                self.tick(15, 2.8)
+                self.assertFalse(v.cinematic_active(2.8))
+                self.assertFalse(_voice_window_allowed(v, 2.8, True, False))
+
+    def test_badge_menu_blocks_mech_update_until_recovery(self):
+        v = self.badge_fixture()
+        v._menu_badge_suppressed = True
+        self.labels[:] = [''] * 4
+        v.mech = Mock()
+        v.mech.poll_events.return_value = []
+        v.mech.current.return_value = ('flight', 10.)
+        self.tick(40, 3.)
+        v.mech.update.assert_not_called()
+        self.assertEqual(v.scene, Scene.MENU_SUPPRESSED)
+        self.assertEqual(v.mech_state(3.), 'other')
+
+    def test_wgc_split_preserves_full_resonance_ring(self):
+        from ww_vision import PAD_RES_X, PAD_RES_Y, PAD_RES_RING
+        for bike in (False, True):
+            r = Rect(0, 0, 3840, 2160)
+            w = replace(self.window, client_rect=r)
+            v = WWVision(lambda: (0, 0), tracker=self.tracker, capture=self.capture, ocr=False, bike=bike)
+            self.tracker.poll.return_value = w
+            v._setup(w)
+            hud, forte = v.wgc_hud['hud'], v.wgc_hud['forte']
+            left = PAD_RES_X - PAD_RES_RING[1] - 4
+            self.assertLessEqual(hud.left, left)
+            pixels = np.zeros((hud.height, hud.width, 3), np.uint8)
+            pixels[PAD_RES_Y - hud.top, left - hud.left] = 213
+            tiles = dict(hud=pixels, forte=np.full((forte.height, forte.width, 3), 117, np.uint8))
+            self.capture.grab.return_value = FrameContext(1, 1., 5, w, False, 'wgc', tiles)
+            v.step = Mock()
+            v._tick(1.)
+            image = v.step.call_args.args[0]
+            x, y = v._pad_xy(left, PAD_RES_Y)
+            self.assertEqual(image[y, x, 0], 213)
+            self.assertEqual(image[y, x - 1, 0], 0)
+            fx, fy = v.forte_box[:2]
+            self.assertEqual(image[fy, fx, 0], 117)
+
     def test_v250_mech_suppresses_normal_skills_and_emits_events(self):
         v = self.badge_fixture()
         v.mech = Mock()

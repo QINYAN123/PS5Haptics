@@ -48,6 +48,10 @@ PAD_BADGE_X = 3672                     # badge centre x
 PAD_HALF = 80                          # icon box half size
 PAD_RING = (74, 96)                    # liberation energy ring radius range
 PAD_REGION = (PAD_X - 100, PAD_SLOTS[0] - 100, PAD_BADGE_X + 50, PAD_SLOTS[-1] + 100)
+PAD_RES_X, PAD_RES_Y = 3091, 1681
+PAD_RES_DISC, PAD_RES_RING = 68, (68, 100)
+PAD_CAST_WINDOW = .75
+LIBERATION_CINEMATIC_S = 2.2
 CONTROL_HUD_GRACE = 0.45       # input-only mode samples every 0.18 s
 _L2_STRONG = frozenset(('L2', '12', 'I2', '|2', '22'))
 _L2_BADGES = _L2_STRONG | frozenset(('2',))
@@ -137,6 +141,118 @@ def disc_stats(bgra, cx, cy, r, white_scale=1.0):
     count = np.count_nonzero(mask)
     return (np.count_nonzero(mask & (mn >= round(225 * white_scale)) & (mx - mn <= round(25 * white_scale))) / count,
             np.count_nonzero(mask & (mx < round(100 * white_scale))) / count)
+
+
+@lru_cache(maxsize=32)
+def _annulus(r0, r1):
+    y, x = np.ogrid[-r1:r1, -r1:r1]
+    rr = x*x + y*y
+    return (rr >= r0*r0) & (rr < r1*r1)
+
+
+def resonance_ring_stats(bgra, cx, cy, r0, r1, white_scale=1.0):
+    """统计实取样环带中的彩色与高亮像素；越界不能用边缘像素补齐。"""
+    h, w = bgra.shape[:2]
+    if not 0 <= r0 < r1 or not (0 <= cx < w and 0 <= cy < h):
+        return 0., 0.
+    x, y = max(0, cx-r1), max(0, cy-r1)
+    right, bottom = min(w, cx+r1), min(h, cy+r1)
+    mask = _annulus(r0, r1)[y-cy+r1:bottom-cy+r1, x-cx+r1:right-cx+r1]
+    if not np.any(mask):
+        return 0., 0.
+    patch = bgra[y:bottom, x:right, :3]
+    hi = np.maximum(np.maximum(patch[..., 0], patch[..., 1]), patch[..., 2])
+    lo = np.minimum(np.minimum(patch[..., 0], patch[..., 1]), patch[..., 2])
+    n = np.count_nonzero(mask)
+    return (np.count_nonzero(mask & (hi-lo > 55*white_scale) & (hi > 145*white_scale)) / n,
+            np.count_nonzero(mask & (hi > 220*white_scale)) / n)
+
+
+def icon_signature(bgra, cx, cy, r):
+    """圆盘内缩成 16×16 灰度指纹，去均值并归一化，不采外环与背景。"""
+    h, w = bgra.shape[:2]
+    if r < 2 or cx-r < 0 or cy-r < 0 or cx+r > w or cy+r > h:
+        return None
+    from PIL import Image
+    crop = bgra[cy-r:cy+r, cx-r:cx+r, :3]
+    # 各通道取均值，避免同一白色图标因场景色调而改变结构。
+    small = Image.fromarray(crop.mean(-1).astype(np.uint8)).resize((16, 16), Image.Resampling.BOX)
+    sig = np.array(small, np.float32)
+    mask = _disc_mask(8)
+    sig -= sig[mask].mean()
+    sig[~mask] = 0
+    sig = sig.ravel()
+    norm = float(np.linalg.norm(sig))
+    return sig / norm if norm > 1. else None
+
+
+class _PadExtraSkills:
+    """只从新鲜的手柄 HUD 帧产生事件，不写 L2/R2 的门控状态。"""
+    def __init__(self):
+        self.base = self.seed = self.previous = None
+        self.samples = self.hot_frames = self.r1_frames = 0
+        self.ready = self.hot = self.announced = self.r1 = self.r1_was_dark = False
+        self.hot_seen = self.hot_announced = self.e_cast = self.e_press = -99.
+        self.r1_press = self.r1_since = self.e_since = -99.
+        self.last_frame = None
+
+    def resonance(self, now, switch, obs, press, events):
+        white, dark, col, hi, sig, cd = obs
+        ready = not cd and .12 <= white <= .60 and dark >= .25
+        glow = not cd and .10 <= white <= .60 and dark >= .18 and (col >= .22 or hi >= .22)
+        stable = now-switch >= 1.2
+        changed = (stable and ready and white >= .14 and sig is not None
+                   and self.base is not None and float(self.base @ sig) < .55)
+        candidate = glow or changed
+        self.hot_frames = min(2, self.hot_frames + 1) if candidate else 0
+        hot = self.hot_frames >= 2
+        if not hot:
+            self.announced = False
+        if hot and not self.announced and stable and now-self.hot_announced >= 2.5:
+            self.announced = True
+            events.append(('ww', 'resonance', 'enhanced_ready'))
+            self.hot_announced = now
+        # 只在切人后常态稳定时建基线，成型后不让后续强化图标污染它。
+        if self.base is None:
+            if stable and ready and not candidate and sig is not None:
+                if self.samples and float((self.seed @ sig) / np.linalg.norm(self.seed)) < .85:
+                    self.samples = 0
+                self.seed = self.seed + sig if self.samples else sig.copy()
+                self.samples += 1
+                if self.samples == 3:
+                    self.base = self.seed / np.linalg.norm(self.seed)
+            else:
+                self.samples = 0
+        recent_hot = self.hot or now-self.hot_seen <= .35
+        shape_drop = (self.previous is not None and sig is not None and float(self.previous @ sig) < .70)
+        if (press >= self.e_since and press > max(switch, self.e_press) and 0 <= now-press <= PAD_CAST_WINDOW
+                and now-self.e_cast >= .45 and ((self.ready and not ready)
+                or (recent_hot and (not candidate or shape_drop)))):
+            events.append(('ww', 'resonance', 'enhanced_cast' if recent_hot else 'cast'))
+            self.e_cast, self.e_press = now, press
+        if hot:
+            self.hot_seen = now
+        if (ready or hot) and not (self.ready or self.hot):
+            self.e_since = now
+        self.ready, self.hot, self.previous = ready, hot, sig
+
+    def special(self, now, switch, lit, press, events):
+        if lit:
+            self.r1_frames = min(2, self.r1_frames + 1)
+            if self.r1_frames == 2:
+                if not self.r1 and self.r1_was_dark:
+                    events.append(('ww', 'special_skill', 'ready'))
+                if not self.r1:
+                    self.r1_since = now
+                self.r1 = True
+        else:
+            if (self.r1 and press >= self.r1_since and press > max(switch, self.r1_press)
+                    and 0 < now-press <= PAD_CAST_WINDOW):
+                events.append(('ww', 'special_skill', 'cast'))
+                self.r1_press = press
+            self.r1 = False
+            self.r1_frames = 0
+            self.r1_was_dark = True
 
 
 def icon_lit(white, dark, ring, was_on=False, confirmed_badges=False):
@@ -312,6 +428,7 @@ class WWVision:
         self._ult_frozen = False
         self.frame = None
         self._frame_id = -1
+        self._skill_frame_key = None
         self.menu_guard = menu_guard and self.cfg.get('ww_menu_guard', True)
         self.visual_menu = False
         self.concerto = Concerto()
@@ -321,6 +438,8 @@ class WWVision:
         self.degraded = ''
         self.status = {}
         self._badge_frame = None
+        self._r1_badge = None
+        self._liberation_cinematic_until = -9.0
         self._seen_pad = False
         self._input_lock = threading.Lock()
         self.left_since = None
@@ -343,6 +462,10 @@ class WWVision:
         self.cam = camera; self.icons = {k: IconState() for k in ROIS}; self.forte = ForteState()
         self.events = collections.deque(maxlen=64)
         self.last_press = {'L': -9.0, 'R': -9.0}; self.prev_in = {'L': 0.0, 'R': 0.0}
+        self.extra_skills = _PadExtraSkills()
+        self.physical_skill_presses = {}
+        self._extra_buttons = 0
+        self._armed_lib_press = -99.
         self.trigger_presses = trigger_presses
         self.seen_presses = list(trigger_presses()) if trigger_presses else [None, None]
         self.pre_press = {}; self.last_cast = {k: -9.0 for k in ROIS}
@@ -429,6 +552,9 @@ class WWVision:
                 br = to_rect(sc((x, y, x1 - x, y1 - y)))
                 if br.width > 0 and br.height > 0:
                     hud_rects.append(br)
+        if self.skills and self.skill_icons:
+            radius = PAD_RES_RING[1] + 4
+            hud_rects.append(to_rect(sc((PAD_RES_X - radius, PAD_RES_Y - radius, 2 * radius, 2 * radius))))
         all_rects = list(hud_rects)
         if fb_rect.width > 0 and fb_rect.height > 0:
             all_rects.append(fb_rect)
@@ -460,32 +586,31 @@ class WWVision:
     def _pad_xy(self, x, y):
         return int(x * self.sx) - self.ox, int(y * self.sy) - self.oy
 
+    def _read_badge(self, frame, slot):
+        hb, wb = int(30 * self.sy), int(42 * self.sx)
+        bx, by = self._pad_xy(PAD_BADGE_X, PAD_SLOTS[slot])
+        crop = frame[max(0, by - hb):by + hb, max(0, bx - wb):bx + wb, :3]
+        if not self.ocr or not crop.size:
+            return ''
+        try:
+            return self.ocr.read_gray(crop.mean(-1).astype(np.uint8))
+        except Exception as exc:
+            self.degraded = 'badge ' + type(exc).__name__
+            self.ocr = False
+            return ''
+
     def _pad_update(self, frame, now):
         """Read the button badges; remember where the L2 / R2 icons are."""
         if self.frame is not None:
             if self._badge_frame == self.frame.frame_id:
                 return
             self._badge_frame = self.frame.frame_id
-        hb, wb = int(30 * self.sy), int(42 * self.sx)
         labels = [''] * len(PAD_SLOTS)
-
-        def read(slot):
-            bx, by = self._pad_xy(PAD_BADGE_X, PAD_SLOTS[slot])
-            crop = frame[max(0, by - hb):by + hb, max(0, bx - wb):bx + wb, :3]
-            if not self.ocr or not crop.size:
-                return ''
-            try:
-                return self.ocr.read_gray(crop.mean(-1).astype(np.uint8))
-            except Exception as exc:
-                self.degraded = 'badge ' + type(exc).__name__
-                self.ocr = False
-                return ''
-
         checked = set()
         if self.pad is not None:
             for skill in ('echo', 'liberation'):
                 slot = PAD_SLOTS.index(self.pad[skill])
-                labels[slot] = read(slot)
+                labels[slot] = self._read_badge(frame, slot)
                 checked.add(slot)
         # Strong L2 lookalikes with an explicit R2 fix the pair without two extra OCR calls.
         # A lone '2' needs a wider scan to check its neighbouring R1 in this frame.
@@ -496,7 +621,10 @@ class WWVision:
                 or norm(labels[PAD_SLOTS.index(self.pad['liberation'])]) != 'R2'):
             for slot in range(len(labels)):
                 if slot not in checked:
-                    labels[slot] = read(slot)
+                    labels[slot] = self._read_badge(frame, slot)
+            checked.add(3)
+        # 快速扫描只读 L2/R2，第四槽若亮起再补读角标。
+        self._r1_badge = norm(labels[3]) if 3 in checked else None
         lay = badge_layout(labels)
         normalized = [norm(value) for value in labels]
         self.layout = '|'.join(labels)
@@ -622,16 +750,63 @@ class WWVision:
                 self.ready_since[k] = None; wants[k] = False
         return wants
 
+    def _extra_obs(self, frame, now, key, x, y, disc, ring, scale):
+        cx, cy = self._pad_xy(x, y)
+        r = max(1, round(disc*self.sy))
+        white, dark = disc_stats(frame, cx, cy, r, scale)
+        if white < .10 or white > .60 or dark < .18:
+            return white, dark, 0., 0., None, False
+        col, hi = resonance_ring_stats(frame, cx, cy, max(1, round(ring[0]*self.sy)),
+                                       max(2, round(ring[1]*self.sy)), scale)
+        hy = max(1, round(22*self.sy))
+        cd = self._cooldown(key, frame[cy-hy:cy+hy, cx-r:cx+r]) is not None
+        sig = icon_signature(frame, cx, cy, r) if key == 'pad_resonance' and not cd else None
+        return white, dark, col, hi, sig, cd
+
+    def _read_extra_skills(self, frame, now, frame_key):
+        track = self.extra_skills
+        if track.last_frame == frame_key:
+            return
+        track.last_frame = frame_key
+        scale = self._badge_white_scale(frame) if now < self.lib_badges_until else 1.
+        obs = self._extra_obs(frame, now, 'pad_resonance', PAD_RES_X, PAD_RES_Y,
+                              PAD_RES_DISC, PAD_RES_RING, scale)
+        track.resonance(now, self.switch_time, obs, self.last_press.get('E', -99.), self.events)
+        lit = False
+        if self.pad.get('liberation') == PAD_SLOTS[2]:
+            white, dark, col, hi, _, cd = self._extra_obs(frame, now, 'pad_special', PAD_X,
+                                                          PAD_SLOTS[3], PAD_DISC, PAD_RING, scale)
+            lit = not cd and .12 <= white <= .60 and dark >= .20 and (col >= .28 or hi >= .12)
+            if lit and self._r1_badge is None:
+                self._r1_badge = self._read_badge(frame, 3).upper().replace(' ', '')
+            lit = lit and self._r1_badge in ('R1', 'R')
+        track.special(now, self.switch_time, lit, self.last_press.get('R1', -99.), self.events)
+
+    def cinematic_active(self, now):
+        return now < self._liberation_cinematic_until and not self._menu_open(now)
+
+    def _cinematic_press(self, now):
+        stamp = self._armed_lib_press
+        return (stamp > max(self.switch_time, self.last_cast['liberation'])
+                and 0 <= now-stamp <= PAD_CAST_WINDOW and self._seen_pad
+                and not self._switch_pending(now) and self.left_since is None
+                and not self._menu_badge_suppressed and self._last_mech_mode == 'other'
+                and not self.after_bike)
+
     def _cast(self, k, now):
         press = self.last_press[SIDE_OF[k]]
-        if press > self.last_cast[k] and 0 <= now - press <= CAST_WINDOW:
+        window = PAD_CAST_WINDOW if k == 'liberation' and press == self._armed_lib_press else CAST_WINDOW
+        if press > self.last_cast[k] and 0 <= now - press <= window:
             self.last_cast[k] = press
-            if k == 'liberation' and self.skill_icons and self.cfg.get('ww_freeze_compensation'):
-                self.freeze.cast(now)
+            if k == 'liberation':
+                self._liberation_cinematic_until = now + LIBERATION_CINEMATIC_S
+                if self.skill_icons and self.cfg.get('ww_freeze_compensation'):
+                    self.freeze.cast(now)
             self.events.append(('ww', k, 'cast'))
 
     def step(self, frame, now, frame_id=None):
         """Process one captured region (BGRA). Public for tests."""
+        self._skill_frame_key = frame_id if frame_id is not None else now
         l2, r2 = self.inputs()
         presses = {}
         if self.trigger_presses is not None or any(self.physical_presses):
@@ -641,7 +816,7 @@ class WWVision:
                 if stamp is None or stamp == self.seen_presses[i] or stamp > now:
                     continue
                 self.seen_presses[i] = stamp
-                if now - stamp <= CAST_WINDOW:
+                if now - stamp <= (PAD_CAST_WINDOW if side == 'R' else CAST_WINDOW):
                     presses[side] = stamp
         self.last_frame = now
         with self._input_lock:
@@ -650,27 +825,49 @@ class WWVision:
         previous_hat, self.prev_hat = self.prev_hat, hat
         if self.dpad is not None and hat != cur_input_hat and (hat == 6 or cur_input_hat == 6):
             self.notify_hat(hat, now)
+        self.visual_menu = False
+        if self._menu_open(now) or self._switch_pending(now):
+            self._liberation_cinematic_until = -9.0
+        rstamp = presses.get('R')
+        if rstamp is None and self.trigger_presses is None and self.prev_in['R'] <= .5 < r2:
+            rstamp = now
+        if (rstamp is not None and self._seen_pad and self.pad and self.skill_icons
+                and self.final['liberation'].state and self.left_since is None
+                and not self._menu_badge_suppressed and not self.after_bike
+                and self._last_mech_mode == 'other' and self.context_seen - .35 <= rstamp <= self.context_seen + MENU_HUD_GRACE):
+            self._armed_lib_press = rstamp
         if frame is not None and not frame[::8, ::8, :3].any():
+            cast = self._cinematic_press(now)
+            stamp = self._armed_lib_press
             self._expire_mech(now)
-            self._inactive(preserve_mech=True)
+            self._inactive(preserve_mech=True, now=now)
+            if cast:
+                self._armed_lib_press = self.last_press['R'] = stamp
+                self._cast('liberation', now)
             self.prev_in.update(L=l2, R=r2)
             self.frames += 1
             return
         if self.blank_frame:
             self.refresh_badges_after = now
             self.blank_frame = False
-        self.visual_menu = False
         hidden = False
         if frame is not None and (self.menu_guard or (self.skill_icons and self.cfg.get('ww_freeze_compensation'))):
             hidden = self._hidden(frame)
+            if hidden and self._cinematic_press(now) and self.final['liberation'].state:
+                self.last_press['R'] = self._armed_lib_press
+                self._cast('liberation', now)
+                # 播片首帧不是菜单；实际轮盘仍由物理按键单独处理。
+                self.visual_menu = False
             if self.menu_guard and self.freeze.start is None and now > self.freeze.candidate:
-                self.visual_menu = hidden and self.frame is not None
+                self.visual_menu = hidden and self.frame is not None and not self.cinematic_active(now)
         menu = self._menu_open(now)
+        if self.menu_guard and self.cinematic_active(now):
+            self._menu_badge_suppressed = False
         menu_suppressed = getattr(self, '_menu_badge_suppressed', False)
         next_scene = Scene.MENU_SUPPRESSED if (self.menu_guard and (menu or menu_suppressed)) else Scene.EXPLORE
         mech = getattr(self, 'mech', None)
         mech_mode = 'other'
-        if mech is not None and not menu:
+        if mech is not None and not (menu or menu_suppressed):
             try:
                 mech.update(frame, self._pad_xy, now, frame_id)
                 mech_mode, _ = mech.current(now)
@@ -680,8 +877,9 @@ class WWVision:
                 self.degraded = 'mech ' + type(exc).__name__
                 mech.reset()
                 mech_mode = 'other'
-        elif mech is not None and menu:
+        elif mech is not None:
             mech.reset()
+            self._mech_events.clear()
         if mech is not None and mech_mode != self._last_mech_mode:
             self._last_mech_mode = mech_mode
             if self.trace is not None:
@@ -717,7 +915,9 @@ class WWVision:
             self.last_press.update(L=-9.0, R=-9.0)
             self.frames += 1
             return
-        if self.bike is not None or menu:
+        if menu_suppressed and self.bike is not None:
+            self.bike.reset()
+        if (self.bike is not None and not menu_suppressed) or menu:
             with self._input_lock:
                 left_since = self.left_since
                 menu_epoch = self._menu_epoch
@@ -874,7 +1074,10 @@ class WWVision:
 
     def _on_switch(self, hat, now, pressed_at):
         self.concerto = Concerto()
+        self.extra_skills = _PadExtraSkills()
+        self._armed_lib_press = -99.
         self.freeze.reset()
+        self._liberation_cinematic_until = -9.0
         self.switch_time = pressed_at
         self.settle_presses.clear()
         self.switches += 1
@@ -912,7 +1115,10 @@ class WWVision:
         if self.recorder is not None and self.forte_box is not None:
             self.recorder.add(frame, self.boxes, self.forte_box, l2, r2)
         refresh = self.refresh_badges_after is not None and now >= self.refresh_badges_after
-        badge_due = (refresh or self._menu_badge_suppressed
+        # 物理 E 按下后，不能用菜单切入前的角标确认图标消失。
+        e_press = self.last_press.get('E', -99.)
+        verify_e = self.extra_skills.ready and self.context_scan < e_press <= now
+        badge_due = (refresh or verify_e or self._menu_badge_suppressed
                      or now - self.context_scan >= BADGE_SCAN_INTERVAL or self.frames % 5 == 0)
         if self.ocr and self.skill_icons and badge_due:
             self._pad_update(frame, now)
@@ -920,6 +1126,18 @@ class WWVision:
                 self.refresh_badges_after = None
         pad_on = bool(self.ocr) and self.pad is not None and now - self.pad_time < 2.0
         pad_wants = self._pad_wants(frame, now) if pad_on else None
+        if (pad_on and not self._badge_misses and now < self.lib_badges_until
+                and not self._menu_badge_suppressed and not self.visual_menu
+                and self.left_since is None and 0 <= now-self.context_seen <= MENU_HUD_GRACE):
+            self._read_extra_skills(frame, now, self.frame.frame_id if self.frame is not None else (
+                self._skill_frame_key if self._skill_frame_key is not None else now))
+        else:
+            self.extra_skills = _PadExtraSkills()
+        if (pad_on and self.final['liberation'].state and self._cinematic_press(now)
+                and (0 <= self.lib_lit < .06 or (self.context_scan == now
+                and self.context_seen != now and not any(ch.isalnum() for ch in self.layout)))):
+            self.last_press['R'] = self._armed_lib_press
+            self._cast('liberation', now)
         settling_liberation = now < self.liberation_settle_until
         bright = {}
         for k, (x, y, w, h) in self.boxes.items():
@@ -1053,6 +1271,8 @@ class WWVision:
         self.shots += 1
 
     def _reset_detectors(self):
+        self.extra_skills = _PadExtraSkills()
+        self._armed_lib_press = -99.
         self.concerto = Concerto()
         self.boss, self.enemy = Presence(), Presence()
         self.freeze.reset()
@@ -1062,7 +1282,11 @@ class WWVision:
             self.mech.expire_if_lost(now)
             self._mech_events.extend(self.mech.poll_events())
 
-    def _inactive(self, *, preserve_mech=False):
+    def _inactive(self, *, preserve_mech=False, now=None):
+        keep_cast = preserve_mech and now is not None and self.cinematic_active(now)
+        if not keep_cast:
+            self._liberation_cinematic_until = -9.0
+            self.events.clear()
         self._ult_frozen = False
         self.scene = Scene.INACTIVE
         self.visual_menu = self.after_bike = False
@@ -1085,7 +1309,6 @@ class WWVision:
         self.input_log.clear()
         self.pre_press.clear()
         self.last_press.update(L=-9., R=-9.)
-        self.events.clear()
         self.pad = None
         self.lib_badges_until = 0.
         self.basic_hold_started = None
@@ -1214,7 +1437,9 @@ class WWVision:
             self._inactive()
             return
         boxes = {'hud': self.region}
-        if not self._menu_open(now):
+        if self._menu_open(now):
+            self._liberation_cinematic_until = -9.0
+        else:
             boxes.update(detector_boxes(self.width, self.height, self.cfg.get('ww_concerto_fx'),
                                         self.cfg.get('ww_combat_detection'), now >= self.next_enemy))
         ctx = self.capture.grab(w, boxes, now, wgc_hud=self.wgc_hud)
@@ -1223,7 +1448,7 @@ class WWVision:
         self._expire_mech(now)
         if ctx is None:
             if self.last_frame is None or now - self.last_frame >= SKILL_HUD_TTL:
-                self._inactive(preserve_mech=True)
+                self._inactive(preserve_mech=True, now=now)
             return
         if ctx.generation != w.generation or self.tracker.poll() != w:
             self._inactive()
@@ -1251,7 +1476,9 @@ class WWVision:
             self.step(hud, now, ctx.frame_id)
             grace = MENU_HUD_GRACE if self.skill_icons else CONTROL_HUD_GRACE
             need_misses = MENU_BADGE_MISSES if self.skill_icons else 1
-            if self.menu_guard and self._menu_badge_suppressed:
+            if self.cinematic_active(now):
+                self._menu_badge_suppressed = False
+            elif self.menu_guard and self._menu_badge_suppressed:
                 if self.context_seen == now:
                     self._menu_badge_suppressed = False
                     self.visual_menu = False
@@ -1370,6 +1597,12 @@ class WWVision:
     def reset_input_state(self):
         """手柄断连/重连/重置时清空挂起的十字键与隧铠状态，避免长按静音锁死。"""
         with self._input_lock:
+            self._liberation_cinematic_until = -9.0
+            self._armed_lib_press = -99.
+            self._extra_buttons = 0
+            self.physical_skill_presses.clear()
+            for key in ('E', 'R1'):
+                self.last_press.pop(key, None)
             self.input_hat = 8
             self.left_since = None
         self._last_mech_mode = 'other'
@@ -1394,6 +1627,7 @@ class WWVision:
                 if short and hat not in SWITCH_HATS:
                     hat = 6
         if self.skills and hat in SWITCH_HATS:
+            self._liberation_cinematic_until = -9.0
             self.switch_request = (hat, stamp)
             if self.skills and self.trace is not None and not self.skill_icons:
                 self.input_log.append((stamp, f'hat={hat}'))
@@ -1409,6 +1643,15 @@ class WWVision:
         self.notify_hat(report[8] & 0x0F)
         if not self.skills:
             return
+        extra = int(bool(report[8] & 0x80)) | (2 if len(report) > 9 and report[9] & 2 else 0)
+        with self._input_lock:
+            edges, self._extra_buttons = extra & ~self._extra_buttons, extra
+            if edges:
+                stamp = time.monotonic()
+                for bit, key in ((1, 'E'), (2, 'R1')):
+                    if edges & bit:
+                        self.physical_skill_presses[key] = self.last_press[key] = stamp
+                self.scan_wake.set()
         buttons = (report[8] >> 4) & (NORMAL_ATTACK | RESONANCE_ATTACK)
         if report[5] >= TRIGGER_ATTACK_LEVEL:
             buttons |= ECHO_ATTACK
@@ -1492,7 +1735,7 @@ class WWVision:
     def mech_state(self, now=None):
         """返回当前隧铠模态：'other' | 'ground' | 'overclock' | 'flight'。"""
         now = time.monotonic() if now is None else now
-        if self.stop_ev.is_set() or self._menu_open(now) or self.blank_frame or self.mech is None:
+        if self.stop_ev.is_set() or self._menu_open(now) or self._menu_badge_suppressed or self.blank_frame or self.mech is None:
             return 'other'
         mode, _ = self.mech.snapshot(now)
         return mode

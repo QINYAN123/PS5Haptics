@@ -81,7 +81,7 @@ def _make_mock_haptic_out():
 
 class TestSpeakerCueSynthesizer(unittest.TestCase):
     def test_all_presets_render_clean_finite_and_safe_peak(self):
-        self.assertEqual(len(CUE_PRESETS), 6)
+        self.assertEqual(len(CUE_PRESETS), 14)
         synth = SpeakerCueSynthesizer()
         self.assertIsNone(synth.render(HOP))
 
@@ -112,6 +112,29 @@ class TestSpeakerCueSynthesizer(unittest.TestCase):
             low_energy = float(np.sum(spec[freqs < 150.0]))
             total_energy = float(np.sum(spec)) + 1e-12
             self.assertLess(low_energy / total_energy, 0.01, f'{name} 低频泄漏过高')
+
+    def test_new_presets_have_expected_envelopes_peaks_and_cooldowns(self):
+        synth = SpeakerCueSynthesizer()
+        expected = {'liberation_cast': (310, .58, .60),
+                    'resonance_enhanced_ready': (230, .56, 1.2),
+                    'resonance_enhanced_cast': (260, .58, .60),
+                    'resonance_cast': (115, .48, .45),
+                    'special_skill_ready': (230, .56, 1.2),
+                    'special_skill_cast': (250, .58, .60),
+                    'echo_cast': (165, .50, .60), 'forte_release': (210, .54, .60)}
+        for name, (length_ms, peak, cooldown) in expected.items():
+            with self.subTest(name=name):
+                synth.reset()
+                wave = synth._waveforms[name]
+                self.assertEqual(len(wave), round(RATE * (length_ms + 2) / 1000))
+                self.assertAlmostEqual(float(np.max(np.abs(wave))), peak, places=5)
+                self.assertEqual(float(wave[0]), 0.)
+                self.assertEqual(float(wave[-1]), 0.)
+                self.assertTrue(synth.trigger(name, now=0.))
+                self.assertFalse(synth.trigger(name, now=cooldown - .001))
+                self.assertTrue(synth.trigger(name, now=cooldown))
+        for name in CUE_PRESETS.keys() - expected.keys():
+            self.assertTrue(.48 <= CUE_PRESETS[name]['target_peak'] <= .54)
 
     def test_unknown_cue_and_cooldown_dedup(self):
         synth = SpeakerCueSynthesizer(cooldown_s=1.2)
@@ -202,23 +225,46 @@ class TestSkillVoiceWindow(unittest.TestCase):
         e_1000 = float(np.sum(spec[(freqs >= 900) & (freqs <= 1100)]))
         self.assertGreater(e_1200, e_1000 * 0.2, '输出应带回施法前的 80 ms 预卷音频')
 
-    def test_window_hard_cap_at_2600ms(self):
-        det = _FakeDetector(prob=0.9)
-        win = SkillVoiceWindow(detector=det)
-        self.assertTrue(win.trigger_cast('echo'))
+    def test_window_deadlines_by_kind_and_no_inference_after_close(self):
+        for name, duration in [('liberation', 2.2), ('echo', 1.5), ('forte', 1.8),
+                               ('resonance_enhanced', 1.8), ('special_skill', 1.8)]:
+            with self.subTest(kind=name):
+                det = _FakeDetector(prob=0.)
+                win = SkillVoiceWindow(detector=det)
+                self.assertTrue(win.trigger_cast(name, now=1.))
+                z = np.zeros(HOP)
+                self.assertIsNone(win.process(z, z, now=1. + duration - .001))
+                self.assertTrue(win.window_open)
+                self.assertIsNone(win.process(z, z, now=1. + duration))
+                self.assertFalse(win.window_open)
+                self.assertEqual(det.calls, 1)
+                win.process(z, z, now=2. + duration)
+                self.assertEqual(det.calls, 1)
 
-        phase = 0.0
-        for i in range(260):
-            blk = _sine(1000.0, HOP, amp=0.28, phase=phase)
-            phase += 2.0 * math.pi * 1000.0 * HOP / RATE
-            win.process(blk, blk)
-
-        # 超过 2.60 s 后必须强制关窗并回到 None
+    def test_echo_sample_clock_and_combined_window_hard_cap(self):
+        win = SkillVoiceWindow(detector=_FakeDetector())
+        win.trigger_cast('echo', now=0.)
+        z = np.zeros(HOP)
+        for _ in range(149):
+            win.process(z, z)
+        self.assertTrue(win.window_open)
+        win.process(z, z)
         self.assertFalse(win.window_open)
-        self.assertFalse(win.speaking)
-        for _ in range(10):
-            blk = _sine(1000.0, HOP, amp=0.28)
-            self.assertIsNone(win.process(blk, blk))
+        win.trigger_cast('liberation', now=0.)
+        win.trigger_cast('liberation', now=2.)
+        win.process(z, z, now=3.599)
+        self.assertTrue(win.window_open)
+        win.process(z, z, now=3.6)
+        self.assertFalse(win.window_open)
+
+    def test_battle_voice_reaches_gate_after_two_hops(self):
+        det = _FakeDetector(prob=.35)
+        win = SkillVoiceWindow(detector=det)
+        win.trigger_cast('resonance_enhanced', now=0.)
+        sig = _sine(1100, HOP, amp=.20) + _sine(100, HOP, amp=.36)
+        self.assertIsNone(win.process(sig, sig, now=.01))
+        self.assertIsNotNone(win.process(sig, sig, now=.02))
+        self.assertTrue(win.speaking)
 
     def test_low_frequency_explosion_veto(self):
         det = _FakeDetector(prob=0.75)  # 模拟误报高置信
@@ -288,7 +334,7 @@ class TestSkillVoiceWindow(unittest.TestCase):
 
 
 class TestTargetedSpeakerMixerAndIsolation(unittest.TestCase):
-    def test_cue_ducked_6db_during_voice(self):
+    def test_cue_ducked_only_when_voice_active(self):
         # 对照组：仅播放提示音
         mix_solo = TargetedSpeakerMixer(detector=_FakeDetector(prob=0.0))
         mix_solo.trigger_cue('liberation_ready', now=0.0)
@@ -306,16 +352,16 @@ class TestTargetedSpeakerMixerAndIsolation(unittest.TestCase):
         solo_cue = mix_solo.step(zeros, zeros, enable_chime=True, enable_voice=False, now=0.04)
         self.assertIsNotNone(solo_cue)
 
-        # 独立对比仅开 enable_chime 时的提示音电平（此时 voice.speaking 仍为 True -> 应精确压低 0.5x）
+        # 独立对比仅开 enable_chime 时的提示音电平（此时 voice.speaking 仍为 True -> 应精确压低 0.72x）
         mix_cue_only = TargetedSpeakerMixer(detector=_FakeDetector(prob=0.9))
         mix_cue_only.voice._gate_open = True
         mix_cue_only.trigger_cue('liberation_ready', now=0.0)
         ducked_cue = mix_cue_only.cue.render(HOP, duck=mix_cue_only.DUCK_FACTOR)
         self.assertIsNotNone(ducked_cue)
         ratio = float(np.sqrt(np.mean(ducked_cue ** 2))) / float(np.sqrt(np.mean(solo_cue ** 2)))
-        self.assertAlmostEqual(ratio, 0.5, places=3, msg='台词开启时提示音应压低约 6 dB (0.5x)')
+        self.assertAlmostEqual(ratio, 0.72, places=3, msg='台词开启时提示音应压低约 2.85 dB (0.72x)')
 
-        # 验证 TargetedSpeakerMixer.step 同步叠加台词 + 0.5x 提示音
+        # 验证 TargetedSpeakerMixer.step 同步叠加台词 + 0.72x 提示音
         mix_both = TargetedSpeakerMixer(detector=_FakeDetector(prob=0.9))
         mix_both.trigger_cast('liberation', now=0.0)
         for i in range(4):
@@ -329,7 +375,27 @@ class TestTargetedSpeakerMixerAndIsolation(unittest.TestCase):
         combined = mix_both.step(vocal, vocal, enable_chime=True, enable_voice=True, now=0.04)
         voice_only = mix_ref_voice.step(vocal, vocal, enable_chime=False, enable_voice=True, now=0.04)
         diff = combined - voice_only
-        np.testing.assert_allclose(diff, solo_cue * 0.5, rtol=1e-4, atol=1e-5)
+        np.testing.assert_allclose(diff, solo_cue * 0.72, rtol=1e-4, atol=1e-5)
+
+    def test_liberation_cast_plays_at_full_level_before_speech(self):
+        mix = TargetedSpeakerMixer(detector=_FakeDetector(prob=0.))
+        solo = SpeakerCueSynthesizer()
+        self.assertTrue(mix.trigger_cue('liberation_cast', now=0.))
+        self.assertTrue(mix.trigger_cast('liberation', now=0.))
+        solo.trigger('liberation_cast', now=0.)
+        z = np.zeros(HOP)
+        for i in range(20):
+            y = mix.step(z, z, now=i * .01)
+            np.testing.assert_array_equal(y, solo.render())
+            self.assertFalse(mix.voice.speaking)
+        mix = TargetedSpeakerMixer(detector=_FakeDetector(prob=.99))
+        for name in ('liberation_cast', 'special_skill_ready', 'special_skill_cast', 'forte_release'):
+            self.assertTrue(mix.trigger_cue(name, now=0.))
+        self.assertTrue(mix.trigger_cast('liberation', now=0.))
+        for i in range(16):
+            v = _sine(1000, HOP, amp=.9)
+            out = mix.step(v, v, now=i * .01)
+            self.assertLessEqual(float(np.max(np.abs(out))), .850001)
 
     def test_ch3_ch4_grip_channels_bit_exact_isolation(self):
         mixer = TargetedSpeakerMixer(detector=_FakeDetector(prob=0.9))

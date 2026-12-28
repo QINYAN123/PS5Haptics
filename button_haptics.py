@@ -47,6 +47,7 @@ class ControlTracker:
     def __init__(self):
         self.last_action = -float("inf")
         self.prev = None; self.events = deque(maxlen=64)
+        self.named_events = deque(maxlen=64)
         self.trig = {'L': False, 'R': False}; self.stick = {'L': False, 'R': False}
 
     def update(self, r):
@@ -63,8 +64,11 @@ class ControlTracker:
             return
         for name, (_b, _m, side, kind) in BUTTONS.items():
             if state[name] != prev[name]:
-                if state[name] and name in ('square', 'cross', 'circle', 'triangle', 'L1', 'R1'):
-                    self.last_action = time.monotonic()
+                if name in ('square', 'cross', 'circle', 'triangle', 'L1', 'R1'):
+                    stamp = time.monotonic()
+                    self.named_events.append((name, state[name], stamp))
+                    if state[name]:
+                        self.last_action = stamp
                 self.events.append(('button', side, kind, state[name]))
         if state['dpad'] != prev['dpad']:
             self.events.append(('button', 'L', 'dpad', state['dpad'] is not None))
@@ -79,8 +83,10 @@ class ControlTracker:
             if on != self.trig[side]:
                 self.trig[side] = on
                 if emit:
+                    stamp = time.monotonic()
+                    self.named_events.append((side + '2', on, stamp))
                     if on:
-                        self.last_action = time.monotonic()
+                        self.last_action = stamp
                     self.events.append(('trigger', side, 'trigger', on))
         for side, (x, y) in (('L', (r[1], r[2])), ('R', (r[3], r[4]))):
             m = math.hypot((x - 128) / 127, (y - 128) / 127)
@@ -91,10 +97,17 @@ class ControlTracker:
                     self.events.append(('stick', side, 'stick', True))
 
     def drain(self):
+        return self._drain(self.events)
+
+    def drain_named(self):
+        return self._drain(self.named_events)
+
+    @staticmethod
+    def _drain(events):
         out = []
         while True:
             try:
-                out.append(self.events.popleft())
+                out.append(events.popleft())
             except IndexError:
                 return out
 

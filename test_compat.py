@@ -686,6 +686,7 @@ def test_silent_source_releases_audio_triggers(scene="游戏", suppress=False, r
     hid.poll_input.return_value = (0.5, 0.5)
     hid.buttons.last_action = -100.
     hid.buttons.drain.return_value = ()
+    hid.buttons.drain_named.return_value = ()
     engine.process.side_effect = lambda l, r, _: (l, r, (float(l.max()), float(r.max())))
     output.dev = {'name': 'test pad'}
     output.failure = None
@@ -1273,6 +1274,7 @@ def test_v2330_speaker_stability():
     hid.poll_input.return_value = (0.0, 0.0)
     hid.buttons.last_action = -100.0
     hid.buttons.drain.return_value = ()
+    hid.buttons.drain_named.return_value = ()
     engine.process.side_effect = lambda l, r, _: (l, r, (0.0, 0.0))
     vpad.feedback.return_value = ((0, 0), False, None)
     vpad.wave.pull.return_value = (np.zeros(app.HOP, np.float32), np.zeros(app.HOP, np.float32))
@@ -1388,6 +1390,7 @@ def test_v2331_ps_screenshot():
         hid.poll_input.return_value = (0.0, 0.0)
         hid.buttons.last_action = -100.0
         hid.buttons.drain.return_value = ()
+        hid.buttons.drain_named.return_value = ()
         engine.process.side_effect = lambda l, r, _: (l, r, (0.0, 0.0))
         vpad.feedback.return_value = ((0, 0), False, None)
         vpad.wave.pull.return_value = (np.zeros(app.HOP, np.float32), np.zeros(app.HOP, np.float32))
@@ -1523,6 +1526,7 @@ def test_v2332_free_button_mapping_and_key_output():
     hid.poll_input.return_value = (0.0, 0.0)
     hid.buttons.last_action = -100.0
     hid.buttons.drain.return_value = ()
+    hid.buttons.drain_named.return_value = ()
     engine.process.side_effect = lambda l, r, _: (l, r, (0.0, 0.0))
     vpad.feedback.return_value = ((0, 0), False, None)
     vpad.wave.pull.return_value = (np.zeros(app.HOP, np.float32), np.zeros(app.HOP, np.float32))
@@ -1680,6 +1684,7 @@ def test_v2333_speaker_edge_and_manual_gain():
     hid.poll_input.return_value = (0.0, 0.0)
     hid.buttons.last_action = -100.0
     hid.buttons.drain.return_value = ()
+    hid.buttons.drain_named.return_value = ()
     engine.process.side_effect = lambda l, r, _: (l, r, (0.0, 0.0))
     vpad.feedback.return_value = ((0, 0), False, None)
     vpad.wave.pull.return_value = (np.zeros(app.HOP, np.float32), np.zeros(app.HOP, np.float32))
@@ -2187,7 +2192,7 @@ def test_v240_vision_contract():
     import selfcheck
     import ui_scifi as ui
 
-    assert about.VERSION == '2.6.0'
+    assert about.VERSION == '2.7.0'
     defaults = dict(ww_capture_backend='auto', ww_hdr_mode='auto', ww_hdr_ui_nits=0,
                     ww_window_guard=True, ww_menu_guard=True, ww_renodx_auto=True,
                     ww_hdr_drop_recovery=True, ww_concerto_fx=True, ww_boss_fx=True,

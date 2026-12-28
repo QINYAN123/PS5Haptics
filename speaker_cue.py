@@ -20,7 +20,7 @@ from haptic_dsp import RATE, HOP, FastSOS
 CUE_PRESETS = {
     'liberation_ready': {
         'label': '大招就绪',
-        'target_peak': 0.42,
+        'target_peak': 0.52,
         'notes': [
             {
                 'kind': 'harmonics',
@@ -35,7 +35,7 @@ CUE_PRESETS = {
     },
     'echo_ready': {
         'label': '声骸就绪',
-        'target_peak': 0.40,
+        'target_peak': 0.48,
         'notes': [
             {
                 'kind': 'harmonics',
@@ -50,7 +50,7 @@ CUE_PRESETS = {
     },
     'concerto_ready': {
         'label': '协奏满环',
-        'target_peak': 0.44,
+        'target_peak': 0.54,
         'notes': [
             {
                 'kind': 'harmonics',
@@ -74,7 +74,7 @@ CUE_PRESETS = {
     },
     'mech_enter': {
         'label': '隧铠着装',
-        'target_peak': 0.44,
+        'target_peak': 0.54,
         'notes': [
             {
                 'kind': 'sweep',
@@ -100,7 +100,7 @@ CUE_PRESETS = {
     },
     'mech_flight': {
         'label': '隧铠升空',
-        'target_peak': 0.42,
+        'target_peak': 0.52,
         'notes': [
             {
                 'kind': 'sweep',
@@ -117,7 +117,7 @@ CUE_PRESETS = {
     },
     'mech_overclock': {
         'label': '隧铠超频',
-        'target_peak': 0.44,
+        'target_peak': 0.54,
         'notes': [
             {
                 'kind': 'harmonics',
@@ -141,7 +141,46 @@ CUE_PRESETS = {
     },
 }
 
-VALID_CAST_KINDS = ('liberation', 'echo', 'forte')
+def _tone(freqs, duration, decay, delay=0., gain=1., attack=3.):
+    return dict(kind='harmonics', freqs=freqs, duration_ms=duration, decay_ms=decay,
+                delay_ms=delay, gain=gain, attack_ms=attack)
+
+
+def _sweep(start, end, duration, decay, gain=1., overtone=.08):
+    return dict(kind='sweep', f_start=start, f_end=end, duration_ms=duration,
+                decay_ms=decay, delay_ms=0., gain=gain, attack_ms=4., overtone_ratio=overtone)
+
+
+# 每个预设的起音、衰减和尾部独立，技能快速连发时仍能分辨。
+CUE_PRESETS.update({
+    'liberation_cast': dict(label='共鸣解放释放', target_peak=.58, cooldown_s=.60, notes=[
+        _sweep(480, 960, 126, 108, .86),
+        _tone(((880, 1.), (1320, .56), (1760, .30)), 218, 78, 92)]),
+    'resonance_enhanced_ready': dict(label='强化共鸣技能就绪', target_peak=.56, notes=[
+        _tone(((1180, 1.), (2360, .19)), 100, 49, gain=.85),
+        _tone(((1760, 1.), (3520, .14)), 146, 55, 84)]),
+    'resonance_enhanced_cast': dict(label='强化共鸣技能释放', target_peak=.58, cooldown_s=.60, notes=[
+        _sweep(920, 1880, 92, 65, overtone=.04),
+        _tone(((740, .92), (1480, .55)), 192, 61, 68)]),
+    'resonance_cast': dict(label='共鸣技能释放', target_peak=.48, cooldown_s=.45, notes=[
+        _tone(((1040, 1.), (1560, .47)), 115, 33, attack=2.5)]),
+    'special_skill_ready': dict(label='特殊技能就绪', target_peak=.56, notes=[
+        _tone(((980, 1.), (1960, .12)), 73, 37, gain=.75),
+        _tone(((1310, 1.), (2620, .10)), 85, 42, 54, .89),
+        _tone(((1960, 1.),), 122, 52, 108)]),
+    'special_skill_cast': dict(label='特殊技能释放', target_peak=.58, cooldown_s=.60, notes=[
+        _sweep(720, 1440, 118, 82),
+        _tone(((1080, 1.), (2160, .15)), 158, 58, 92)]),
+    'echo_cast': dict(label='声骸释放', target_peak=.50, cooldown_s=.60, notes=[
+        _sweep(680, 1020, 165, 67, overtone=.16)]),
+    'forte_release': dict(label='共鸣回路释放', target_peak=.54, cooldown_s=.60, notes=[
+        _tone(((880, 1.), (1320, .58)), 86, 37),
+        _tone(((880, .64), (1320, 1.)), 130, 50, 80, .89)]),
+})
+
+CAST_WINDOW_SECONDS = {'liberation': 2.2, 'echo': 1.5, 'forte': 1.8,
+                       'resonance_enhanced': 1.8, 'special_skill': 1.8}
+VALID_CAST_KINDS = tuple(CAST_WINDOW_SECONDS)
 
 
 def _build_envelope(n_samples, rate, attack_ms, decay_ms, tail_fade_ms=3.0):
@@ -183,7 +222,7 @@ def _synth_note(spec, rate):
 
 
 def _render_preset_wave(preset, rate):
-    """将预设中的所有音符按各自延迟叠加并归一化到舒适峰值区（<= 0.48）。"""
+    """将预设中的所有音符按各自延迟叠加并归一化到舒适峰值区（<= 0.60）。"""
     parts = []
     total_len = 0
     for spec in preset['notes']:
@@ -195,7 +234,7 @@ def _render_preset_wave(preset, rate):
     for offset, wave in parts:
         mix[offset:offset + len(wave)] += wave
     peak = float(np.max(np.abs(mix))) if total_len else 0.0
-    target_peak = min(0.46, float(preset.get('target_peak', 0.45)))
+    target_peak = min(0.60, float(preset.get('target_peak', 0.45)))
     if peak > 1e-9:
         mix *= target_peak / peak
     # 留出 2 ms 绝对零尾便于高通滤波器干净收尾
@@ -235,7 +274,8 @@ class SpeakerCueSynthesizer:
             return False
         ts = time.monotonic() if now is None else float(now)
         last = self._last_trigger.get(name)
-        if last is not None and (ts - last) < self.cooldown_s:
+        cooldown = min(self.cooldown_s, CUE_PRESETS[name].get('cooldown_s', self.cooldown_s))
+        if last is not None and ts < last + cooldown:
             return False
         if len(self._voices) >= self.max_voices:
             return False
@@ -317,16 +357,15 @@ class SkillVoiceWindow:
 
     PRE_ROLL_MS = 80
     WINDOW_MIN_S = 0.06
-    WINDOW_MAX_S = 2.60
     WINDOW_MAX_EXTEND_S = 3.60
 
-    SPEECH_ON = 0.60
-    SPEECH_OFF = 0.35
+    SPEECH_ON = 0.34
+    SPEECH_OFF = 0.16
     CONFIRM_HOPS = 2
     HOLD_HOPS = 14
     EARLY_CLOSE_HOPS = 35       # 350 ms 稳定静音后提前收窗
 
-    LOW_VETO_RATIO = 1.45
+    LOW_VETO_RATIO = 2.4
     LOW_VETO_MIN_RMS = 0.04
     FADE_MS = 4.0
     TARGET_PEAK = 0.55
@@ -552,14 +591,15 @@ class SkillVoiceWindow:
         if kind not in VALID_CAST_KINDS:
             return False
         ts = time.monotonic() if now is None else float(now)
-        max_samples = int(round(self.WINDOW_MAX_S * self.rate))
+        window_s = CAST_WINDOW_SECONDS[kind]
+        max_samples = int(round(window_s * self.rate))
         hard_samples = int(round(self.WINDOW_MAX_EXTEND_S * self.rate))
 
         if not self._window_open:
             self._window_open = True
             self._last_kind = kind
             self._window_start_ts = ts
-            self._window_deadline_ts = ts + self.WINDOW_MAX_S
+            self._window_deadline_ts = ts + window_s
             self._window_hard_cap_ts = ts + self.WINDOW_MAX_EXTEND_S
             self._elapsed_samples = 0
             self._deadline_samples = max_samples
@@ -580,7 +620,7 @@ class SkillVoiceWindow:
 
         # 已开启：温和续期，绝不超过总连续 3.6 秒硬顶
         self._last_kind = kind
-        new_deadline = min(self._window_hard_cap_ts, ts + self.WINDOW_MAX_S)
+        new_deadline = min(self._window_hard_cap_ts, ts + window_s)
         self._window_deadline_ts = max(self._window_deadline_ts, min(new_deadline, self._window_hard_cap_ts))
         new_samples = min(self._hard_cap_samples, self._elapsed_samples + max_samples)
         self._deadline_samples = max(self._deadline_samples, new_samples)
@@ -719,10 +759,10 @@ class SkillVoiceWindow:
 class TargetedSpeakerMixer:
     """便捷组合器：将纯提示音合成器与施法台词窗口统一混流。
 
-    台词播放期间自动将提示音压低 6 dB（0.5×）；无任何有效内容时严格返回 None。
+    台词播放期间自动将提示音压低 约 2.85 dB（0.72×）；无任何有效内容时严格返回 None。
     """
 
-    DUCK_FACTOR = 0.5
+    DUCK_FACTOR = 0.72
 
     def __init__(self, detector=None, rate=RATE):
         self.rate = int(rate)

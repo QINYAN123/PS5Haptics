@@ -3,6 +3,7 @@
 Only speaker/headset PCM is processed. Grip channels must never pass through this.
 5 ms lookahead catches transients before attenuation; no waveshaping or auto boost.
 """
+from collections import deque
 import math
 import numpy as np
 from scipy.signal import butter, lfilter, lfilter_zi
@@ -33,28 +34,52 @@ class SpeakerSafety:
         self.limited_samples = 0
         self.invalid_samples = 0
         self.by_source = {}
+        # 统计归属于延迟线中的原始输入，不把上一分路的尾音算到本块。
+        self._stats_pending = deque([(None, None, self.delay)])
         self._pending_active = False
 
-    def _record_source(self, source, n, peak, limited, min_gain):
-        if n <= 0:
-            return
-        key = str(source) if source else 'default'
+    def _source_entry(self, key):
         entry = self.by_source.get(key)
         if entry is None:
             entry = {'samples': 0, 'limited': 0, 'peak_in': 0.0, 'min_gain': 1.0}
             self.by_source[key] = entry
+        return entry
+
+    def _record_source(self, source, raw, peak, gains=None, audible=None):
+        n = len(raw)
+        if n <= 0:
+            return
+        key = str(source) if source else 'default'
+        entry = self._source_entry(key)
         entry['samples'] += n
-        entry['limited'] += limited
         if peak > entry['peak_in']:
             entry['peak_in'] = float(peak)
-        if min_gain < entry['min_gain']:
-            entry['min_gain'] = float(min_gain)
+        # 只有真实输入超过静音阈值、延迟输出也有信号，才可能发生有效压低。
+        mask = np.abs(raw) > 1e-4 if peak > 1e-4 else None
+        self._stats_pending.append((key, mask, n))
+        pos = 0
+        while pos < n:
+            route, active, count = self._stats_pending.popleft()
+            take = min(n - pos, count)
+            if gains is not None and route is not None and active is not None:
+                g = gains[pos:pos + take]
+                valid = active[:take] & (np.abs(audible[pos:pos + take]) > 1e-4) & (g < .999)
+                limited = int(np.count_nonzero(valid))
+                if limited:
+                    self.limited_samples += limited
+                    target = self._source_entry(route)
+                    target['limited'] += limited
+                    target['min_gain'] = min(target['min_gain'], float(np.min(g, where=valid, initial=1.0)))
+            if take < count:
+                rest = None if active is None else active[take:]
+                self._stats_pending.appendleft((route, rest, count - take))
+            pos += take
 
     def stats_summary(self):
         """返回分路限幅统计摘要（供周期性日志诊断）。"""
         parts = []
         for k, v in self.by_source.items():
-            if v['samples'] <= 0:
+            if v['samples'] <= 0 and not v['limited']:
                 continue
             att_db = -20.0 * math.log10(max(v['min_gain'], 1e-6)) if v['min_gain'] < 0.9999 else 0.0
             parts.append(f"{k}:峰={v['peak_in']:.2f},限幅={v['limited']}/{v['samples']},衰减={att_db:.1f}dB")
@@ -77,10 +102,10 @@ class SpeakerSafety:
             x = np.nan_to_num(x, nan=0., posinf=0., neginf=0.)
             hi = float(x.max()); lo = float(x.min())
         peak = hi if hi >= -lo else -lo
-        raw_peak = peak
+        raw_input, raw_peak = x, peak
         attack_one = float(np.abs(self.attack_zi - self._attack_zi_one).max()) < 1e-9
         if peak < 1e-9 and (self.headset or not self.flt.active) and not self._pending_active and self.gain > 1.0 - 1e-9 and attack_one:
-            self._record_source(source, n, raw_peak, 0, 1.0)
+            self._record_source(source, raw_input, raw_peak)
             return np.zeros(n, dtype=np.float32)
         # Reject corrupt numeric values without poisoning persistent filter state.
         if peak > 16.0:
@@ -96,7 +121,7 @@ class SpeakerSafety:
             out = joined[:n]
             self.pending = joined[n:].copy()
             self._pending_active = jpeak >= 1e-9
-            self._record_source(source, n, raw_peak, 0, 1.0)
+            self._record_source(source, raw_input, raw_peak)
             return out.astype(np.float32)
         if jpeak <= self.ceiling:
             pows = self._rel_pows[:n] if n <= len(self._rel_pows) else (self.release ** np.arange(1, n + 1))
@@ -120,10 +145,7 @@ class SpeakerSafety:
                 self.gain = g
         # Spread attenuation over the lookahead, avoiding an audible gain step.
         gains, self.attack_zi = lfilter(self.attack_kernel, [1.], gains, zi=self.attack_zi)
-        limited = int(np.count_nonzero(gains < .999))
-        min_gain = float(gains.min())
-        self.limited_samples += limited
-        self._record_source(source, n, raw_peak, limited, min_gain)
+        self._record_source(source, raw_input, raw_peak, gains, joined[:n])
         out = joined[:n] * gains
         self.pending = joined[n:].copy()
         self._pending_active = bool(float(np.abs(self.pending).max()) >= 1e-9) if len(self.pending) else False

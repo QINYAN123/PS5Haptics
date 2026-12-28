@@ -270,16 +270,16 @@ class Audio(unittest.TestCase):
             left, right, new = app.duck_ww_audio(raw, raw, gain, True, '叠加')
             self.assertLessEqual(new, gain)
             gain = new
-        self.assertEqual(gain, .45)
+        self.assertEqual(gain, .85)
         for name in ('concerto_ready', 'boss_enter', 'liberation', 'echo', 'forte'):
             fx = EventFX(app.DEFAULTS)
             self.assertTrue(fx.feed('ww', name, 'release' if name == 'forte' else 'cast'))
             event = fx.render_active(app.HOP)
             mixed = app.mix_event(left, right, event, '叠加')
             for i in (0, 1):
-                np.testing.assert_allclose(mixed[i], np.clip(raw * .45 + event[i], -1, 1))
+                np.testing.assert_allclose(mixed[i], np.clip(raw * .85 + event[i], -1, 1))
         for direct, mode in ((False, '自动'), (True, '纯用游戏')):
-            gain = .45
+            gain = .85
             for _ in range(200):
                 _, _, gain = app.duck_ww_audio(raw, raw, gain, direct, mode)
             self.assertEqual(gain, 1.)
@@ -287,7 +287,7 @@ class Audio(unittest.TestCase):
 
 class ConfigAndUI(unittest.TestCase):
     def test_defaults(self):
-        self.assertEqual(app.DEFAULTS['ww_defaults_ver'], 3)
+        self.assertEqual(app.DEFAULTS['ww_defaults_ver'], 4)
         for key in (*app.WW_ENHANCEMENTS, *app.WW_V250_ENHANCEMENTS, 'ww_enabled', 'ww_vision', 'ww_fx', 'ww_click_gate',
                     'ww_bike_swap', 'ww_bike_audio', 'ww_window_guard', 'ww_menu_guard',
                     'ww_renodx_auto', 'ww_hdr_drop_recovery'):
@@ -305,7 +305,7 @@ class ConfigAndUI(unittest.TestCase):
             self.assertTrue(all(cfg[k] for k in app.WW_ENHANCEMENTS))
             self.assertTrue(all(cfg[k] for k in app.WW_V250_ENHANCEMENTS))
             saved = json.loads(path.read_text('utf-8'))
-            self.assertEqual(saved['ww_defaults_ver'], 3)
+            self.assertEqual(saved['ww_defaults_ver'], 4)
             self.assertEqual(saved['custom'], 42)
             self.assertFalse(set(saved) & {'pbz_fx', 'pbz_log_dir'})
             saved['ww_lightbar_hint'] = False
@@ -317,7 +317,7 @@ class ConfigAndUI(unittest.TestCase):
             # 从 v2 升至 v3：保留用户对 v2 项的关闭，仅默认开启 v3 新增 3 项。
             v2_cfg = dict(saved, ww_defaults_ver=2, ww_lightbar_hint=False, ww_mech_fx=False)
             migrated_v2 = app.migrate_config(v2_cfg)
-            self.assertEqual(migrated_v2['ww_defaults_ver'], 3)
+            self.assertEqual(migrated_v2['ww_defaults_ver'], 4)
             self.assertFalse(migrated_v2['ww_lightbar_hint'])
             self.assertTrue(all(migrated_v2[k] for k in app.WW_V250_ENHANCEMENTS))
             saved['ww_defaults_ver'] = 1
@@ -327,7 +327,7 @@ class ConfigAndUI(unittest.TestCase):
                 bool_cfg = dict.fromkeys(app.WW_ENHANCEMENTS, False)
                 bool_cfg['ww_defaults_ver'] = bad_ver
                 migrated = app.migrate_config(bool_cfg)
-                self.assertEqual(migrated['ww_defaults_ver'], 3)
+                self.assertEqual(migrated['ww_defaults_ver'], 4)
                 self.assertTrue(all(migrated[k] for k in app.WW_ENHANCEMENTS))
                 self.assertTrue(all(migrated[k] for k in app.WW_V250_ENHANCEMENTS))
 
@@ -340,7 +340,7 @@ class ConfigAndUI(unittest.TestCase):
         self.assertEqual(updater.summarize_notes('# 标题\n***'), '')
 
     def test_release_and_languages(self):
-        self.assertEqual(about.VERSION, '2.6.0')
+        self.assertEqual(about.VERSION, '2.7.0')
         self.assertTrue(about.RELEASE_HIGHLIGHTS)
         keys = {row[0] for row in i18n.V240_TEXT}
         self.assertTrue({about.RELEASE_TITLE, *about.RELEASE_HIGHLIGHTS} <= keys)

@@ -16,6 +16,7 @@ from ww_mech import (
     MECH_BOXES,
     MECH_HUD_TTL,
     MECH_LOSS_CONFIRM_TTL,
+    WEAK_CONTINUE_MAX_S,
     OVERCLOCK_R2_ZONES,
     R2_BURST_THRESHOLD,
     TEMPLATE_KEYS,
@@ -133,9 +134,10 @@ class MechStateMachineTests(unittest.TestCase):
             r1=self.patches['r1_ground'],
             r2=_make_burst_patch(False),
         )
-        # 首帧即进入状态保护，但不发 mech_enter 事件。
+        # 首帧只保留内部候选，不向扳机或视觉线程发布。
         self.hud.update(ground_f, self.pixel, 10.0, 1)
-        self.assertEqual(self.hud.current(10.0)[0], 'ground')
+        self.assertEqual(self.hud.current(10.0), ('other', 0.0))
+        self.assertEqual(self.hud.snapshot(10.0), ('other', 0.0))
         self.assertFalse(self.hud.confirmed)
         self.assertEqual(self.hud.poll_events(), [])
 
@@ -207,20 +209,79 @@ class MechStateMachineTests(unittest.TestCase):
         self.assertEqual(self.hud.poll_events(), [('ww', 'mech_enter', 'overclock'),
                                                   ('ww', 'mech_overclock', 'ready')])
         before = (self.hud.confirmed, self.hud._last_mode, self.hud._overclock_streak)
-        for now in (1.56, 5.0):
+        gap = 1.10 + MECH_HUD_TTL + .01
+        recovered = gap + .04
+        for now in (gap, recovered + MECH_LOSS_CONFIRM_TTL):
             self.assertEqual(self.hud.snapshot(now), ('other', 0.0))
-        self.assertEqual(self.hud.current(1.56), ('other', 0.0))
-        self.hud.update(self.compose(), self.pixel, 1.57, 3)
+        self.assertEqual(self.hud.current(gap), ('other', 0.0))
+        self.hud.update(self.compose(), self.pixel, gap + .01, 3)
         self.assertEqual((self.hud.confirmed, self.hud._last_mode, self.hud._overclock_streak), before)
         self.assertEqual(self.hud.poll_events(), [])
-        self.hud.update(burst, self.pixel, 1.60, 4)
-        self.assertEqual(self.hud.current(1.60)[0], 'overclock')
+        self.hud.update(burst, self.pixel, recovered, 4)
+        self.assertEqual(self.hud.current(recovered)[0], 'overclock')
         self.assertEqual(self.hud.poll_events(), [])
-        self.hud.expire_if_lost(1.60 + MECH_LOSS_CONFIRM_TTL - 0.001)
+        self.hud.expire_if_lost(recovered + MECH_LOSS_CONFIRM_TTL - 0.001)
         self.assertEqual(self.hud.poll_events(), [])
-        self.hud.expire_if_lost(1.60 + MECH_LOSS_CONFIRM_TTL + 0.001)
+        self.hud.expire_if_lost(recovered + MECH_LOSS_CONFIRM_TTL + 0.001)
         self.hud.current(5.0)
         self.assertEqual(self.hud.poll_events(), [('ww', 'mech_exit', 'off')])
+
+    def test_weak_top_right_slots_and_blocked_frame_leases(self):
+        def feed(n, scores, burst=0.):
+            with patch.object(self.hud, '_score_crop', side_effect=scores), patch('ww_mech.r2_burst_ratio', return_value=burst):
+                self.hud.update(self.compose(), self.pixel, n, int(n * 100))
+            return self.hud.current(n)[0]
+
+        self.assertEqual(feed(0., [.05, .04, .98, .02, .08, .05]), 'other')
+        self.assertEqual(feed(.1, [.05, .04, .98, .02, .08, .05]), 'ground')
+        self.assertTrue(self.hud.confirmed)
+        self.assertEqual(feed(1.0, [.05, .04, .10, .63, .08, .62]), 'flight')
+        self.assertEqual(feed(2.6, [.05, .04, .10, .10, .08, .10], .06), 'flight')
+        self.assertEqual(self.hud.current(4.1)[0], 'flight')
+        self.assertEqual(feed(4.12, [.03, .91, .48, .10, .04, .02]), 'flight')
+        self.assertEqual(feed(4.15, [.03, .91, .08, .10, .04, .02]), 'other')
+        self.assertEqual(feed(4.2, [.05, .04, .10, .10, .08, .10], .10), 'other')
+
+    def test_normal_hud_veto_weak_top_and_blue_ring_cases(self):
+        cases = [
+            ((.05, .95, .98, .98, .99, .99), 'other'),
+            ((.05, .39, .75, .54, .20, .54), 'ground'),
+            ((.05, .39, .75, .55, .20, .55), 'flight'),
+            ((.05, .39, .10, .72, .20, .10), 'flight'),
+            ((.05, .39, .10, .10, .20, .72), 'flight'),
+            ((.05, .40, .98, .98, .99, .99), 'other'),
+            ((.05, .39, .74, .54, .74, .54), 'other'),
+        ]
+        for scores, expected in cases:
+            with self.subTest(scores=scores), patch.object(self.hud, '_score_crop', side_effect=scores * 2):
+                self.hud.reset()
+                self.hud.update(self.compose(), self.pixel, 1., 1)
+                self.assertEqual(self.hud.current(1.)[0], 'other')
+                self.hud.update(self.compose(), self.pixel, 1.1, 2)
+                self.assertEqual(self.hud.current(1.1)[0], expected)
+
+    def test_weak_ring_and_side_slot_cannot_renew_forever(self):
+        for side, ring in ((.1, .1), (.61, 0.)):
+            with self.subTest(side=side):
+                self.hud.reset()
+                def feed(t, slot):
+                    scores = [.05, .04, slot, .10, .08, .10]
+                    with patch.object(self.hud, '_score_crop', side_effect=scores), \
+                            patch('ww_mech.r2_burst_ratio', return_value=ring if slot == side else 0.):
+                        self.hud.update(self.compose(), self.pixel, t, t)
+                    return self.hud.snapshot(t)[0]
+
+                self.assertEqual(feed(.9, .9), 'other')
+                self.assertEqual(feed(1., .9), 'ground')
+                limit = 1. + WEAK_CONTINUE_MAX_S
+                for t in np.arange(1.25, limit + .01, .25):
+                    self.assertEqual(feed(t, side), 'ground')
+                for t in np.arange(limit + .25, limit + MECH_LOSS_CONFIRM_TTL + .5, .25):
+                    mode = feed(t, side)
+                    if t >= limit + MECH_HUD_TTL:
+                        self.assertEqual(mode, 'other')
+                self.assertFalse(self.hud.confirmed)
+                self.assertEqual(self.hud.poll_events().count(('ww', 'mech_exit', 'off')), 1)
 
     def test_concurrent_update_snapshot_and_events(self):
         burst = self.compose(top=self.patches['top_mech'], l2=self.patches['l2_ground'],
@@ -309,6 +370,31 @@ class MechTriggerEffectTests(unittest.TestCase):
 
 
 class MechRealCorpusRegressionTests(unittest.TestCase):
+    def test_dec28_combat_corpus(self):
+        root = Path(__file__).resolve().parent.parent / 'PS5声音触感' / 'traces' / 'ww-shots'
+        paths = sorted(root.glob('195*.png'))
+        if not paths:
+            self.skipTest('无本机指定实战截图')
+        self.assertEqual(len(paths), 85)
+        mech = MechHud()
+        modes = []
+        for i, p in enumerate(paths):
+            with Image.open(p) as im:
+                self.assertEqual(im.size, (1501, 830))
+                arr = np.asarray(im.convert('RGB'))[..., ::-1]
+            # 实机事件截图并非连续视频，按 10 FPS 逐帧回放，不重复首帧。
+            now = 1. + i / 10
+            mech.update(arr, lambda x, y: (x - 2221, y - 1220), now, i)
+            modes.append(mech.current(now)[0])
+            if i == 67:
+                self.assertEqual(mech.state[0], 'ground')
+                self.assertFalse(mech.confirmed)
+        self.assertEqual(modes[:64], ['other'] * 64)
+        self.assertEqual(modes[64:67], ['other'] * 3)
+        self.assertEqual(modes[67:], ['other'] + ['ground'] * 10 + ['flight'] * 5 + ['ground'] * 2)
+        self.assertEqual(mech.poll_events(), [('ww', 'mech_enter', 'ground'), ('ww', 'mech_flight', 'on')])
+
+    @unittest.skipIf(os.environ.get('WW_MECH_CORPUS_195_ONLY') == '1', '本轮授权仅限 195*.png，不读取其他月份的旧截图')
     def test_optional_real_wgc_corpus(self):
         shots_dir = Path(__file__).resolve().parent.parent / 'PS5声音触感' / 'traces' / 'ww-shots'
         if not shots_dir.is_dir():
@@ -344,7 +430,6 @@ class MechRealCorpusRegressionTests(unittest.TestCase):
                 continue
             bgr = np.ascontiguousarray(arr[..., ::-1])
             nov_checked += 1
-            mech.reset()
             mech.update(bgr, pixel, 1.0 + idx, idx)
             if mech.current(1.0 + idx)[0] != 'other':
                 nov_fp += 1
@@ -352,6 +437,7 @@ class MechRealCorpusRegressionTests(unittest.TestCase):
         self.assertEqual(nov_fp, 0)
 
         # Dec 27 抽样检出地面态、飞行态与与 BikeHud 零冲突。
+        mech.reset()
         modes_seen = set()
         bike_conflicts = 0
         for idx, path in enumerate(dec_files):
@@ -359,7 +445,6 @@ class MechRealCorpusRegressionTests(unittest.TestCase):
             if arr.shape[:2] != (830, 1501):
                 continue
             bgr = np.ascontiguousarray(arr[..., ::-1])
-            mech.reset()
             bike.reset()
             mech.update(bgr, pixel, 100.0 + idx, idx)
             bike.update(bgr, pixel, 100.0 + idx, idx)

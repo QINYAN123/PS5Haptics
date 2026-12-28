@@ -8,6 +8,7 @@
     源码/                    GPL-3.0 源码
     使用说明.md
 """
+import dis
 import pathlib
 import shutil
 import sys
@@ -17,7 +18,7 @@ SRC = pathlib.Path(__file__).resolve().parent.parent          # PS5声音触感�
 TOP = SRC.parent
 sys.path.insert(0, str(SRC))
 import about                                                   # noqa: E402
-VER = sys.argv[1] if len(sys.argv) > 1 else about.VERSION
+VER = sys.argv[1] if __name__ == '__main__' and len(sys.argv) > 1 else about.VERSION
 OUT = TOP / '发布' / f'PS5声音触感-v{VER}'
 INSTALLERS = TOP / '发布' / '依赖安装包-原始'                 # downloaded official installers live here
 
@@ -26,12 +27,55 @@ def copytree(a, b, ignore=None):
     shutil.copytree(a, b, ignore=ignore, dirs_exist_ok=True)
 
 
+def _read_bundle(exe):
+    # 使用构建环境自带的归档读取器。只解码代码对象，不执行待发布程序。
+    from PyInstaller.archive.readers import CArchiveReader
+    archive = CArchiveReader(str(exe))
+    pyz = archive.open_embedded_archive('PYZ.pyz')
+    required = ('ds_endpoint_guard', 'ww_combat_haptics')
+    missing = [name for name in required if name not in pyz.toc]
+    for name in required:
+        if name not in missing:
+            pyz.extract(name)
+    previous = None
+    for op in dis.get_instructions(pyz.extract('about')):
+        if op.opname == 'STORE_NAME' and op.argval == 'VERSION':
+            if previous and previous.opname == 'LOAD_CONST' and isinstance(previous.argval, str):
+                return previous.argval, missing
+            break
+        previous = op
+    raise ValueError('无法确认 about.VERSION 常量')
+
+
+def validate_dist(folder, version):
+    exe = folder / 'PS5Haptics.exe'
+    if not exe.is_file():
+        raise RuntimeError('发布校验失败，缺少 dist/PS5Haptics/PS5Haptics.exe')
+    try:
+        embedded, missing = _read_bundle(exe)
+    except Exception as exc:
+        raise RuntimeError(f'无法读取 PS5Haptics.exe 的内嵌归档，请使用原 PyInstaller 构建环境检查：{exc}') from exc
+    errors = []
+    if embedded != version:
+        errors.append(f'EXE 内嵌版本 {embedded} 与发布版本 {version} 不一致')
+    if missing:
+        errors.append('缺少模块 ' + ', '.join(missing))
+    model = folder / '_internal' / 'models' / 'ww-mech-hud.npz'
+    if (not model.is_file() or not zipfile.is_zipfile(model)
+            or model.read_bytes() != (SRC / 'models' / model.name).read_bytes()):
+        errors.append('models/ww-mech-hud.npz 缺失、损坏或与源码不一致')
+    if errors:
+        raise RuntimeError('发布校验失败：' + '，'.join(errors))
+
+
 def main():
+    dist = SRC / 'dist' / 'PS5Haptics'
+    validate_dist(dist, VER)
     if OUT.exists():
         shutil.rmtree(OUT)
     OUT.mkdir(parents=True)
     app = OUT / 'PS5声音触感'
-    copytree(SRC / 'dist' / 'PS5Haptics', app,
+    copytree(dist, app,
              ignore=shutil.ignore_patterns('mods', 'traces', 'covers', 'config.json', 'event_fx*.json', 'selftest.log', 'last-error.txt', 'game_caps.json',
                                            'isolation-restore.json'))
     copytree(SRC / 'licenses', app / 'licenses')
