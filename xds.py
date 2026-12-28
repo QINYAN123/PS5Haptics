@@ -195,6 +195,7 @@ class VirtualDualSense:
         self.trigger_press_times = (None, None)
         self.bike_input = BikeInput()
         self.bike_context = None
+        self.mech_context = None
         self.ready = threading.Event(); self.error = None
         self._startup = threading.Event()
         self._closing = threading.Event()
@@ -393,13 +394,15 @@ class VirtualDualSense:
         trace = self.trace
         if trace is not None:
             trace.record('raw_hid', report if raw_report is None else raw_report)
+        mech = self.mech_context() if self.mech_context is not None else 'other'
         context = self.bike_context
         bike = context() if context is not None else 'other'
         mapped = report
-        report = self.bike_input.apply(mapped, bike in ('boost', 'air'))
+        report = self.bike_input.apply(mapped, mech == 'other' and bike in ('boost', 'air'))
         if trace is not None:
             trace.record('mapped', mapped, swapped=self.bike_input.swapped)
-        report = self._apply_gate(report, bike == 'other' and not self.bike_input.swapped
+        report = self._apply_gate(report, mech == 'other' and bike in ('other', 'unknown')
+                                  and not self.bike_input.swapped
                                   and not self.bike_input.wait_release)
         if trace is not None:
             trace.record('gated', report)

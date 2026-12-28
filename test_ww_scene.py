@@ -43,6 +43,146 @@ class TestScene(TestCase):
                                                       'dxgi', {'hud': self.image})
         self.v._tick(t)
 
+    def badge_fixture(self):
+        # 真正经过 _tick / OCR 裁片 / 菜单门控 / 状态去抖，不运行游戏或写手柄。
+        from ww_vision import PAD_X, PAD_BADGE_X, PAD_SLOTS
+        v = self.v
+        v.bike.update = Mock()  # 测技能状态的 1s TTL，不让合成图案被当作摩托 HUD。
+        v.ocr = Mock()
+        v.ocr.cooldown.return_value = None
+        self.labels = ['', '12', 'R2', 'R1']
+        def read(gray):
+            idx = int(gray[gray.shape[0] // 2, gray.shape[1] // 2]) - 1
+            return self.labels[idx] if 0 <= idx < len(self.labels) else ''
+        v.ocr.read_gray.side_effect = read
+        for i, slot in enumerate(PAD_SLOTS):
+            x, y = v._pad_xy(PAD_BADGE_X, slot)
+            self.image[y, x] = i + 1
+        # 无能量环的就绪大招：亮字形 + 暗底，必须有角标确认，不能靠亮背景过关。
+        for slot in PAD_SLOTS[1:3]:
+            x, y = v._pad_xy(PAD_X, slot)
+            self.image[y-12:y+12, x-12:x+12] = 245
+        for i in range(12):
+            self.tick(i + 1, 1. + i / 10)
+        return v
+
+    def test_v241_badge_aliases_stay_ready_for_32_combat_ticks(self):
+        v = self.badge_fixture()
+        scans = []
+        for i in range(32):
+            now = round(2.2 + i / 10, 4)
+            # 偶发 R2 丢 R，只有在右边仍有 R1 锚点时才能接受。
+            self.labels[:] = ['', 'L2', '2', 'R1'] if i % 10 in (3, 4, 5) else ['', '12', 'R2', 'R1']
+            before = v.ocr.read_gray.call_count
+            self.tick(13 + i, now)
+            self.assertEqual(v.scene, Scene.EXPLORE)
+            self.assertTrue(v.states(now)['echo'] and v.states(now)['liberation'])
+            self.assertLessEqual(now - v.context_seen, .35 + 1e-8)
+            self.assertGreater(v.lib_badges_until, now)
+            if v.ocr.read_gray.call_count != before:
+                scans.append((self.labels[2], v.ocr.read_gray.call_count - before))
+                self.assertAlmostEqual(v.lib_badges_until, now + 1.25)
+        self.assertIn(('R2', 2), scans)  # 上次布局未变，只读两个槽。
+        self.assertIn(('2', 4), scans)   # 弱 R2 必须真的补读 R1。
+        self.labels[:] = ['', 'L2', '2', '']
+        previous = v.context_seen
+        self.tick(50, 6.)
+        self.assertEqual(v.context_seen, previous)
+        self.assertEqual(v.lib_badges_until, 0.)
+
+    def test_v241_one_missed_scan_and_350ms_capture_stall(self):
+        v = self.badge_fixture()
+        self.assertTrue(v.states(2.1)['liberation'])
+        self.capture.grab.return_value = None
+        v._tick(2.45)
+        self.assertEqual(v.scene, Scene.EXPLORE)
+        self.assertTrue(v.states(2.45)['echo'] and v.states(2.45)['liberation'])
+        last_seen = v.context_seen
+        self.labels[:] = [''] * 4
+        for i in range(2):
+            now = 2.5 + i / 10
+            self.tick(21 + i, now)
+            self.assertEqual(v.scene, Scene.EXPLORE)
+            self.assertTrue(v.states(now)['echo'] and v.states(now)['liberation'])
+        self.assertEqual(v.context_seen, last_seen)
+        self.assertEqual(v._badge_misses, 1)
+        self.labels[:] = ['', 'L2', 'R2', 'R1']
+        self.tick(23, 2.91)
+        self.assertEqual(v._badge_misses, 0)
+        self.capture.grab.return_value = None
+        self.assertFalse(any(v.states(3.92).values()))
+        v._tick(3.92)
+        self.assertEqual(v.scene, Scene.INACTIVE)
+
+    def test_v241_textured_menu_two_misses_and_first_frame_recovery(self):
+        v = self.badge_fixture()
+        self.labels[:] = [''] * 4
+        last = v.context_seen
+        for i in range(1, 19):
+            now = 2.1 + i / 10
+            self.tick(12 + i, now)
+            if v.scene == Scene.MENU_SUPPRESSED:
+                self.assertGreaterEqual(v._badge_misses, 2)
+                self.assertGreater(now - last, 1.10)
+                break
+            self.assertFalse(v._badge_misses >= 2 and now - last > 1.10)
+        else:
+            self.fail('有纹理的菜单未触发静音')
+        self.assertFalse(any(v.states(now).values()))
+        # 选择既不到常规扫描时间、也不是第 5 帧的下一帧。
+        for _ in range(5):
+            if v.frames % 5 != 0 and now - v.context_scan < .10:
+                break
+            now += .25
+            self.tick(v._frame_id + 1, now)
+            self.assertEqual(v.scene, Scene.MENU_SUPPRESSED)
+        self.assertNotEqual(v.frames % 5, 0)
+        self.assertLess(now - v.context_scan, .10)
+        self.labels[:] = ['', 'I2', 'R2', 'R1']
+        now += .25
+        # 模拟输出线程在 OCR 处理途中读取：本帧没判完，不能提前放开菜单保护。
+        read = v.ocr.read_gray.side_effect
+        mid_scan = []
+        def during_scan(gray):
+            mid_scan.append(any(v.states(now).values()))
+            return read(gray)
+        v.ocr.read_gray.side_effect = during_scan
+        self.tick(v._frame_id + 1, now)
+        self.assertTrue(mid_scan)
+        self.assertFalse(any(mid_scan))
+        self.assertEqual(v.scene, Scene.EXPLORE)
+        self.assertFalse(v._menu_badge_suppressed)
+        self.assertEqual(v.context_seen, now)
+        self.assertTrue(v.lib_badges_until > now)
+
+    def test_v241_weak_badges_need_neighbour_support(self):
+        v = self.badge_fixture()
+        for i, (echo, lib, r1, context, confirmed) in enumerate((
+            ('I2', 'R2', '', True, True), ('|2', 'R2', '', True, True),
+            ('2', 'R2', '', True, False), ('2', 'R2', 'R1', True, True),
+            ('2', '2', 'R1', True, True), ('L2', '2', '', False, False),
+            ('XX2', 'R2', 'R1', False, False),
+        )):
+            with self.subTest(echo=echo, lib=lib, r1=r1):
+                now = 3.0 + i
+                self.labels[:] = ['', echo, lib, r1]
+                v._pad_update(self.image, now)
+                self.assertEqual(v.context_seen == now, context)
+                self.assertEqual(v.lib_badges_until, now + 1.25 if confirmed else 0.)
+
+    def test_v241_single_miss_cannot_arm_an_unready_conditional_or_hide_cooldown(self):
+        v = self.badge_fixture()
+        self.labels[:] = [''] * 4
+        self.tick(30, 2.5)
+        self.assertEqual(v._badge_misses, 1)
+        self.assertEqual(v.lib_badges_until, 0.)
+        v.ocr.cooldown.return_value = 3.0
+        self.assertFalse(v._pad_wants(self.image, 2.51)['liberation'])
+        v.ocr.cooldown.return_value = None
+        v.cd_last.clear()
+        v.final['liberation'].state = False
+        self.assertFalse(v._pad_wants(self.image, 2.55)['liberation'])
+
     def test_end_to_end_split_hdr_and_wheel(self):
         from test_ww_concerto import ring
         from ww_capture import Capture
@@ -118,6 +258,128 @@ class TestScene(TestCase):
         self.assertFalse(v.poll())
         self.assertIsNone(v.freeze.start)
         self.assertEqual(v.scene, Scene.INACTIVE)
+
+    def test_v250_menu_dpad_switch_keeps_suppressed(self):
+        v = self.badge_fixture()
+        self.labels[:] = [''] * 4
+        for i in range(1, 20):
+            now = 2.1 + i / 10
+            self.tick(12 + i, now)
+            if v.scene == Scene.MENU_SUPPRESSED:
+                break
+        self.assertTrue(v._menu_badge_suppressed)
+        # 菜单内按十字键切人进入 settle_until 期间，绝不提前解除菜单抑制。
+        v.notify_hat(2, now + 0.05)
+        self.tick(v._frame_id + 1, now + 0.06)
+        self.assertTrue(v._menu_badge_suppressed)
+        self.assertEqual(v.scene, Scene.MENU_SUPPRESSED)
+        self.assertFalse(any(v.states(now + 0.06).values()))
+        # settle 结束但仍未确认角标时继续抑制。
+        self.tick(v._frame_id + 1, now + 0.30)
+        self.assertTrue(v._menu_badge_suppressed)
+        self.assertEqual(v.scene, Scene.MENU_SUPPRESSED)
+        # 重新观测到合法确认角标后才解除抑制。
+        self.labels[:] = ['', '22', 'R2', 'R']
+        t_rec = now + 0.40
+        self.tick(v._frame_id + 1, t_rec)
+        self.assertFalse(v._menu_badge_suppressed)
+        self.assertEqual(v.scene, Scene.EXPLORE)
+        self.assertEqual(v.context_seen, t_rec)
+
+    def test_v250_badge_miss_debounce_and_no_fake_lib_cast(self):
+        v = self.badge_fixture()
+        self.labels[:] = [''] * 4
+        # 10 FPS 下 0.1s 内连续两次扫描只能扣 1 次 miss。
+        v._pad_update(self.image, 2.50)
+        v._pad_update(self.image, 2.60)
+        self.assertEqual(v._badge_misses, 1)
+        v._pad_update(self.image, 2.76)
+        self.assertEqual(v._badge_misses, 2)
+        # 仅因 lib_badges_until 过期导致 R2 消失且无 CD，绝不伪造 liberation cast。
+        v.lib_badges_until = 0.0
+        v.cd['liberation'] = None
+        v.final['liberation'].state = True
+        v.final['liberation'].pending = False
+        v.final['liberation'].count = 0
+        v.last_press['R'] = 2.70
+        v.last_cast['R'] = -9.0
+        v.events.clear()
+        v._pad_wants = lambda _f, _n: {'resonance': None, 'echo': True, 'liberation': False}
+        v._read_skills(self.image, 2.80, 0.0, 1.0, {})
+        v._read_skills(self.image, 2.85, 0.0, 1.0, {})
+        self.assertNotIn(('ww', 'liberation', 'cast'), list(v.events))
+        self.assertIsNone(v.freeze.start)
+
+    def test_v250_ult_freeze_no_cross_thread_tear(self):
+        v = self.badge_fixture()
+        v.cfg['ww_freeze_compensation'] = True
+        v.scene = Scene.ULT_FREEZE
+        v._ult_frozen = True
+        seen_scenes = []
+        seen_states = []
+        orig_frozen = v._frozen
+        def spy_frozen(frame, now, hidden):
+            seen_scenes.append(v.scene)
+            seen_states.append(any(v.states(now).values()))
+            return orig_frozen(frame, now, hidden)
+        v._frozen = spy_frozen
+        v.freeze.cast(2.2)
+        v.freeze.update(2.3, True)
+        v.step(self.image, 2.35, 99)
+        self.assertTrue(seen_scenes)
+        self.assertEqual(seen_scenes[0], Scene.ULT_FREEZE)
+        self.assertFalse(any(seen_states))
+
+    def test_v250_ocr_variants_and_unverified_layout_guard(self):
+        v = self.badge_fixture()
+        # 实机 '22' 强 L2 与 'R' 弱 R1 锚点直接确认。
+        self.labels[:] = ['', '22', '2', 'R']
+        v._pad_update(self.image, 3.0)
+        self.assertEqual(v.context_seen, 3.0)
+        self.assertGreater(v.lib_badges_until, 3.0)
+        # 同槽 2-slot 变体：''|''|'2'|'R2' 满足 context_ok，''|''|'L2'|'2' 在 <=1.2s 内仅续期 pad_time。
+        self.labels[:] = ['', '', 'L2', 'R2']
+        v._pad_update(self.image, 3.5)
+        self.assertEqual(v.pad, {'echo': 1740, 'liberation': 1950})
+        self.labels[:] = ['', '', '2', 'R2']
+        v._pad_update(self.image, 4.0)
+        self.assertEqual(v.pad_time, 4.0)
+        self.assertEqual(v.context_seen, 4.0)
+        self.assertEqual(v.lib_badges_until, 0.0)
+        prev_ctx = v.context_seen
+        self.labels[:] = ['', '', 'L2', '2']
+        v._pad_update(self.image, 4.5)
+        self.assertEqual(v.pad_time, 4.5)
+        self.assertEqual(v.context_seen, prev_ctx)
+        self.assertEqual(v.lib_badges_until, 0.0)
+        # 未校验通过的噪声布局（如 XX2|R2|R1）绝不改写 self.pad / self.pad_time 或清空 after_bike。
+        saved_pad, saved_time = dict(v.pad), v.pad_time
+        v.after_bike = True
+        self.labels[:] = ['XX2', 'R2', 'R1', '']
+        v._pad_update(self.image, 5.0)
+        self.assertEqual(v.pad, saved_pad)
+        self.assertEqual(v.pad_time, saved_time)
+        self.assertTrue(v.after_bike)
+        # 确认恢复后 states() 正常输出。
+        self.labels[:] = ['', 'L2', 'R2', 'R1']
+        v.after_bike = False
+        self.tick(100, 5.4)
+        self.tick(101, 5.5)
+        self.assertFalse(v._menu_badge_suppressed)
+        self.assertTrue(v.states(5.5)['liberation'])
+
+    def test_v250_mech_suppresses_normal_skills_and_emits_events(self):
+        v = self.badge_fixture()
+        v.mech = Mock()
+        v.mech.current.return_value = ('ground', 10.0)
+        v.mech.poll_events.return_value = [('ww', 'mech_enter', 'ground')]
+        v.final['echo'].state = True
+        v.final['liberation'].state = True
+        self.tick(200, 3.0)
+        v._publish()
+        self.assertEqual(v.status['mech'], 'ground')
+        self.assertFalse(any(v.states(3.0).values()))
+        self.assertIn(('ww', 'mech_enter', 'ground'), v.poll())
 
 
 if __name__ == '__main__':

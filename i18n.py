@@ -11,6 +11,45 @@ LANG = 'zh'
 
 # zh, en, ja, ko
 V240_TEXT = [
+    ('鸣潮 4.0 隧铠与定向扬声器版', 'Wuthering Waves 4.0 Mech & Targeted Speaker', '鳴潮 4.0 機甲・指向性スピーカー版', '명조 4.0 기갑 및 지향성 스피커판'),
+    ('新增鸣潮 4.0 隧铠（先锋者）识别、三态扳机与握把灯条反馈', 'Added Wuthering Waves 4.0 mech detection with tri-state triggers, grip and light bar feedback.', '鳴潮 4.0 機甲（先鋒者）の認識と三態トリガー・グリップ・ライトバーに対応', '명조 4.0 기갑(선구자) 인식 및 3상태 트리거·그립·라이트 바 피드백 추가'),
+    ('新增手柄定向扬声器：平时静音，支持技能提示音与释放台词窗口', 'Targeted controller speaker stays silent at rest, playing skill chimes and cast voice lines.', 'コントローラーのスピーカーは通常無音。スキル通知音と発動後ボイスに対応', '컨트롤러 스피커는 평상시 무음이며 스킬 알림음과 시전 대사 창을 지원'),
+    ('修复短时掉帧截断技能、菜单切人解除静音与演出跨线程闪断', 'Fixed brief drop truncation, menu switch unmuting, and cross-thread freeze flicker.', '短時間ドロップでのスキル切断、メニュー切替時の消音解除、演出中の競合を修正', '짧은 프레임 누락 시 스킬 끊김, 메뉴 전환 음소거 해제, 연출 스레드 충돌 수정'),
+    ('兼容 22/R 等实机角标误差，校验通过后才更新 HUD 布局', 'Handles live 22/R OCR badge variants and commits HUD layouts only after validation.', '実機の 22/R などの誤読を許容し、検証後のみ HUD 配置を更新', '실제 22/R 등 버튼 오인식을 보완하고 검증 후에만 HUD 배치를 갱신'),
+    ('修正繁中错字与港台系统语言识别，补齐五国语言状态文案', 'Fixed Traditional Chinese typos, HK/TW system language detection, and 5-language status strings.', '繁体字の誤記と香港・台湾の言語判定を修正し、5言語の表示文言を補完', '번체자 오타 및 홍콩/대만 시스템 언어 감지를 수정하고 5개 언어 문구를 보완'),
+    ('已取消人工 EQ 和锁死高倍自动增益，并针对普通版与 Edge 精英手柄分别做硬件安全限幅防爆音。\n仅技能提示音：平时静音，仅在技能就绪或隧铠切态时播放提示音；特殊事件：平时静音，优先透传游戏原生扬声器音效，并支持技能提示音与释放后台词窗口。\n全部游戏声：播放完整游戏声音。音量增益默认 1.5x，爆音可调低。手柄插了耳机时从耳机出声。',
+     'Artificial EQ and locked high auto-gain are removed, with hardware safety limiting for DualSense and DualSense Edge.\nSkill chimes only: silent at rest, playing chimes on skill readiness and mech transitions; Key moments: silent at rest, prioritizing native controller-speaker audio with chimes and cast voice windows.\nAll game audio: plays the full mix. Gain defaults to 1.5x; lower it if clipping occurs. Outputs to a headset when plugged in.',
+     '人工 EQ と固定高倍率ゲインを廃止し、通常版と Edge それぞれに安全リミッターを適用します。\nスキル音のみ：通常は無音で、スキル準備完了と機甲切替時のみ通知音を再生。特殊イベント：通常は無音で、ゲーム純正のスピーカー音を優先しつつ通知音と発動後ボイスに対応。\nゲーム音声すべて：全体音声を再生。ゲインは既定 1.5x。ヘッドセット接続時はそちらに出力します。',
+     '인공 EQ와 고정 고배율 게인을 제거하고 기본형과 Edge용 안전 리미터를 각각 적용했습니다.\n스킬 알림음만: 평상시 무음, 스킬 준비 및 기갑 전환 시 알림음 재생. 특수 이벤트: 평상시 무음, 게임 기본 스피커 오디오를 우선하며 알림음과 시전 대사 창을 지원.\n게임 소리 전체: 전체 오디오 재생. 게인 기본값 1.5x. 헤드셋 연결 시 헤드셋으로 출력됩니다.'),
+    ('仅技能提示音', 'Skill chimes', 'スキル音のみ', '스킬 알림음만'),
+    ('技能提示音', 'Skill chimes', 'スキル通知音', '스킬 알림음'),
+    ('释放后台词', 'Cast voice lines', '発動後ボイス', '시전 대사'),
+    ('隧铠增强适配', 'Mech enhancements', '機甲強化対応', '기갑 강화 지원'),
+    ('识别鸣潮 4.0 隧铠地面、超频和飞行模态，提供独立握把、灯条与扳机反馈（原生扳机优先，停用摩托换键）。',
+     'Detects Wuthering Waves 4.0 mech ground, overclock, and flight modes with dedicated grip, light bar, and trigger feedback (native triggers retain priority; bike swap disabled).',
+     '鳴潮 4.0 機甲の地上・オーバークロック・飛行モードを認識し、専用のグリップ・ライトバー・トリガー振動を提供します（純正トリガー優先、バイク入替停止）。',
+     '명조 4.0 기갑 지상·오버클럭·비행 모드를 감지해 전용 그립·라이트 바·트리거 피드백을 제공합니다(기본 트리거 우선, 바이크 키 교환 중지).'),
+    ('大招就绪、声骸就绪、协奏满环与隧铠切态时，通过手柄扬声器播放清脆提示音。平时保持静音。',
+     'Plays crisp chimes on the controller speaker for Liberation ready, Echo ready, full Concerto, and mech transitions. Silent otherwise.',
+     '共鳴解放・音骸の準備完了、協奏満タン、機甲切替時にコントローラーから通知音を再生します。通常は無音です。',
+     '공명 해방·에코 준비 완료, 협주 충전 및 기갑 전환 시 컨트롤러 스피커로 알림음을 재생합니다. 평상시에는 무음입니다.'),
+    ('「特殊事件」模式下，大招、声骸与共鸣回路释放后短暂开启人声窗口，将角色台词送到手柄扬声器。',
+     'In Key moments mode, briefly opens a voice window after Liberation, Echo, and Forte casts to route dialogue to the controller speaker.',
+     '「特殊イベント」モードで、共鳴解放・音骸・共鳴回路の発動後に短時間ボイス窓口を開き、台詞をスピーカーへ送ります。',
+     '특수 이벤트 모드에서 공명 해방·에코·공명 회로 시전 후 잠시 음성 창을 열어 대사를 컨트롤러 스피커로 보냅니다.'),
+    ('隧铠 · 地面', 'Mech · Ground', '機甲・地上', '기갑 · 지상'),
+    ('隧铠 · 超频', 'Mech · Overclock', '機甲・過負荷', '기갑 · 오버클럭'),
+    ('隧铠 · 飞行', 'Mech · Flight', '機甲・飛行', '기갑 · 비행'),
+    ('隧铠着装', 'Mech engaged', '機甲装着', '기갑 장착'),
+    ('隧铠解除', 'Mech exited', '機甲解除', '기갑 해제'),
+    ('隧铠升空', 'Mech flight', '機甲離陸', '기갑 이륙'),
+    ('隧铠超频', 'Mech overclock', '機甲過負荷', '기갑 오버클럭'),
+    ('游戏未使用手柄扬声器，已切换全部游戏声', 'Game does not use the controller speaker (all game audio)', 'ゲームがスピーカー未使用のため全音声で再生', '게임이 컨트롤러 스피커를 사용하지 않음 (전체 오디오)'),
+    ('鸣潮 4.0 热修版', 'Wuthering Waves 4.0 Hotfix', '鳴潮 4.0 修正版', '명조 4.0 긴급 수정판'),
+    ('修复战斗中菜单保护误关声骸和大招扳机的问题', 'The menu guard no longer disables Echo and Liberation triggers during combat.', '戦闘中にメニュー判定が音骸と共鳴解放のトリガーを無効にする問題を修正', '전투 중 메뉴 보호 기능이 에코와 공명 해방 트리거를 끄던 문제 수정'),
+    ('容错识别 L2/R2 角标，短时掉帧不再闪断技能扳机', 'L2/R2 badge misreads and brief capture stalls no longer interrupt skill triggers.', 'L2/R2 表示の誤読を許容し、短いフレーム落ちでもスキルトリガーを維持', 'L2/R2 버튼 표기 오인식을 보완하고 잠깐의 프레임 누락에도 스킬 트리거 유지'),
+    ('微调声骸与大招的二段扳机力度，段落更清晰', 'Echo and Liberation have a more distinct second-stage trigger break.', '音骸と共鳴解放の二段トリガーを調整し、段差を感じやすく改善', '에코와 공명 해방의 2단 트리거 저항을 조정해 구분감을 강화'),
+    ('保留 4.0 原生扳机优先，隧铠不套用摩托键位', 'Native 4.0 triggers retain priority. The bike layout is not applied to the mech.', '4.0 の標準トリガーを引き続き優先。機甲にはバイクのボタン割り当てを適用しません。', '4.0 기본 트리거를 우선하며 기갑에는 바이크 키 배치를 적용하지 않음'),
     ('鸣潮 4.0 · RenoDX HDR 与 DLSS 5 必设', 'Wuthering Waves 4.0 · RenoDX HDR & DLSS 5 setup', '鳴潮 4.0 · RenoDX HDR と DLSS 5 の必須設定', '명조 4.0 · RenoDX HDR 및 DLSS 5 필수 설정'),
     ('通用必设', 'Display settings', '共通設定', '공통 설정'),
     ('使用无边框窗口，保持 HUD 可见且不透明度为 100%，确保画面识别与 DLSS 5 叠加正常。', 'Use borderless windowed mode and show the HUD at 100% opacity for screen detection and the DLSS 5 overlay.', '画面認識と DLSS 5 の重ね合わせにはボーダーレスウィンドウを使い、HUD を不透明度 100% で表示します。', '화면 인식과 DLSS 5 오버레이를 위해 테두리 없는 창에서 HUD를 불투명도 100%로 표시하세요.'),
@@ -839,7 +878,20 @@ VISION_TEXT = [
     ('摩托', 'Bike', 'バイク', '바이크', '摩托車'),
     ('协奏已满', 'Concerto full', '協奏満タン', '협주 충전 완료', '協奏已滿'),
     ('识别暂停', 'Detection paused', '認識を一時停止', '인식 일시 정지', '辨識暫停'),
+    ('仅技能提示音', 'Skill chimes', 'スキル音のみ', '스킬 알림음만', '僅技能提示音'),
+    ('技能提示音', 'Skill chimes', 'スキル通知音', '스킬 알림음', '技能提示音'),
+    ('游戏未使用手柄扬声器，已切换全部游戏声', 'Game does not use the controller speaker (all game audio)', 'ゲームがスピーカー未使用のため全音声で再生', '게임이 컨트롤러 스피커를 사용하지 않음 (전체 오디오)', '遊戲未使用控制器喇叭，已切換全部遊戲聲'),
+    ('隧铠 · 地面', 'Mech · Ground', '機甲・地上', '기갑 · 지상', '隧鎧 · 地面'),
+    ('隧铠 · 超频', 'Mech · Overclock', '機甲・過負荷', '기갑 · 오버클럭', '隧鎧 · 超頻'),
+    ('隧铠 · 飞行', 'Mech · Flight', '機甲・飛行', '기갑 · 비행', '隧鎧 · 飛行'),
 ]
+
+
+_TW_FIX = (
+    ('戰斗', '戰鬥'),
+    ('游戲', '遊戲'),
+    ('干脆', '乾脆'),
+)
 
 
 def _traditional(text):
@@ -848,7 +900,11 @@ def _traditional(text):
     try:
         buf = c.create_unicode_buffer(2 * len(text) + 2)
         if c.windll.kernel32.LCMapStringW(0x404, 0x04000000, text, -1, buf, len(buf)):
-            return buf.value
+            out = buf.value
+            for bad, good in _TW_FIX:
+                if bad in out:
+                    out = out.replace(bad, good)
+            return out
     except (AttributeError, OSError):
         pass
     return text
@@ -913,11 +969,13 @@ def tr(s):
 
 
 def system_lang():
-    """Windows UI language -> zh / ja / ko / en."""
+    """Windows UI language -> zh / zh-TW / ja / ko / en."""
     try:
         import ctypes
-        lid = ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF
-        return {0x04: 'zh', 0x11: 'ja', 0x12: 'ko'}.get(lid, 'en')
+        lid = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+        if lid in (0x0404, 0x0C04, 0x1004, 0x1404):
+            return 'zh-TW'
+        return {0x04: 'zh', 0x11: 'ja', 0x12: 'ko'}.get(lid & 0x3FF, 'en')
     except Exception:
         return 'zh'
 

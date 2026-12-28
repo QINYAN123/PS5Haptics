@@ -287,8 +287,8 @@ class Audio(unittest.TestCase):
 
 class ConfigAndUI(unittest.TestCase):
     def test_defaults(self):
-        self.assertEqual(app.DEFAULTS['ww_defaults_ver'], 2)
-        for key in (*app.WW_ENHANCEMENTS, 'ww_enabled', 'ww_vision', 'ww_fx', 'ww_click_gate',
+        self.assertEqual(app.DEFAULTS['ww_defaults_ver'], 3)
+        for key in (*app.WW_ENHANCEMENTS, *app.WW_V250_ENHANCEMENTS, 'ww_enabled', 'ww_vision', 'ww_fx', 'ww_click_gate',
                     'ww_bike_swap', 'ww_bike_audio', 'ww_window_guard', 'ww_menu_guard',
                     'ww_renodx_auto', 'ww_hdr_drop_recovery'):
             self.assertIs(app.DEFAULTS[key], True)
@@ -303,13 +303,23 @@ class ConfigAndUI(unittest.TestCase):
             path.write_text(json.dumps(old), 'utf-8')
             cfg = app.load_config(path)
             self.assertTrue(all(cfg[k] for k in app.WW_ENHANCEMENTS))
+            self.assertTrue(all(cfg[k] for k in app.WW_V250_ENHANCEMENTS))
             saved = json.loads(path.read_text('utf-8'))
-            self.assertEqual(saved['ww_defaults_ver'], 2)
+            self.assertEqual(saved['ww_defaults_ver'], 3)
             self.assertEqual(saved['custom'], 42)
             self.assertFalse(set(saved) & {'pbz_fx', 'pbz_log_dir'})
             saved['ww_lightbar_hint'] = False
+            saved['ww_mech_fx'] = False
             path.write_text(json.dumps(saved), 'utf-8')
-            self.assertFalse(app.load_config(path)['ww_lightbar_hint'])
+            reloaded = app.load_config(path)
+            self.assertFalse(reloaded['ww_lightbar_hint'])
+            self.assertFalse(reloaded['ww_mech_fx'])
+            # 从 v2 升至 v3：保留用户对 v2 项的关闭，仅默认开启 v3 新增 3 项。
+            v2_cfg = dict(saved, ww_defaults_ver=2, ww_lightbar_hint=False, ww_mech_fx=False)
+            migrated_v2 = app.migrate_config(v2_cfg)
+            self.assertEqual(migrated_v2['ww_defaults_ver'], 3)
+            self.assertFalse(migrated_v2['ww_lightbar_hint'])
+            self.assertTrue(all(migrated_v2[k] for k in app.WW_V250_ENHANCEMENTS))
             saved['ww_defaults_ver'] = 1
             self.assertTrue(app.migrate_config(saved)['ww_lightbar_hint'])
             # bool 是 int 子类，True/False 不能被误认为已迁移版本
@@ -317,8 +327,9 @@ class ConfigAndUI(unittest.TestCase):
                 bool_cfg = dict.fromkeys(app.WW_ENHANCEMENTS, False)
                 bool_cfg['ww_defaults_ver'] = bad_ver
                 migrated = app.migrate_config(bool_cfg)
-                self.assertEqual(migrated['ww_defaults_ver'], 2)
+                self.assertEqual(migrated['ww_defaults_ver'], 3)
                 self.assertTrue(all(migrated[k] for k in app.WW_ENHANCEMENTS))
+                self.assertTrue(all(migrated[k] for k in app.WW_V250_ENHANCEMENTS))
 
     def test_notes(self):
         body = "\n## 更新亮点\n---\n### What's New\n\n- **原生扳机**协同\n1. 触感共存\n* 指南"
@@ -329,7 +340,7 @@ class ConfigAndUI(unittest.TestCase):
         self.assertEqual(updater.summarize_notes('# 标题\n***'), '')
 
     def test_release_and_languages(self):
-        self.assertEqual(about.VERSION, '2.4.0')
+        self.assertEqual(about.VERSION, '2.5.0')
         self.assertTrue(about.RELEASE_HIGHLIGHTS)
         keys = {row[0] for row in i18n.V240_TEXT}
         self.assertTrue({about.RELEASE_TITLE, *about.RELEASE_HIGHLIGHTS} <= keys)
@@ -338,6 +349,10 @@ class ConfigAndUI(unittest.TestCase):
             for row in table:
                 self.assertEqual(len(row), 5 if table is i18n.VISION_TEXT else 4)
                 self.assertTrue(all(s.strip() for s in row))
+        i18n.set_lang('zh-TW')
+        self.assertEqual(i18n.tr(about.RELEASE_TITLE), i18n._traditional(about.RELEASE_TITLE))
+        for line in about.RELEASE_HIGHLIGHTS:
+            self.assertEqual(i18n.tr(line), i18n._traditional(line))
         for idx, lang in enumerate(('zh', 'en', 'ja', 'ko')):
             i18n.set_lang(lang)
             for row in i18n.V240_TEXT:
@@ -429,6 +444,61 @@ class ConfigAndUI(unittest.TestCase):
         vis.skill_icons = True
         vis.step(frame, 2.0)
         self.assertEqual(calls, [True])
+
+    def test_mech_trigger_arbitration_and_native_priority(self):
+        from pad_input import ButtonMap
+        from ww_mech import mech_trigger_effects
+        mapping = ButtonMap()
+        off_eff = app.effect_off()
+        nat_l = app.effect_vibration(6, 40)
+        mech_l, mech_r = mech_trigger_effects('overclock', (False, False), 1.0, 1.0, 1.0, (False, False))
+        # 空闲侧用隧铠效果且不写 gate；原生效果始终优先。
+        effs, gates, srcs = app.resolve_native_triggers(
+            '自动', (nat_l, off_eff), (nat_l, off_eff), mapping, (False, False),
+            lambda i: app.effect_vibration(4, 30), None, (None, None), {'L': 145, 'R': 170},
+            True, True, 'other', None, None, True,
+            mech_mode='overclock', mech_effects=(mech_l, mech_r),
+        )
+        self.assertEqual(srcs, ('native', 'mech'))
+        self.assertEqual(effs[0], nat_l)
+        self.assertEqual(effs[1], mech_r)
+        self.assertEqual(gates, {'L': None, 'R': None})
+        # 隧铠优先于普通增强与音频兜底，但低于摩托右侧氮气。
+        bike_r = app.effect_vibration(7, 25)
+        effs2, gates2, srcs2 = app.resolve_native_triggers(
+            '叠加', (off_eff, off_eff), (off_eff, off_eff), mapping, (False, False),
+            lambda i: app.effect_vibration(4, 30), None, (None, None), {'L': 145, 'R': 170},
+            False, False, 'boost', bike_r, None, True,
+            mech_mode='overclock', mech_effects=(mech_l, mech_r),
+        )
+        self.assertEqual(srcs2, ('off', 'bike'))
+        self.assertEqual(effs2[1], bike_r)
+        self.assertEqual(gates2, {'L': None, 'R': None})
+        effs3, gates3, srcs3 = app.resolve_native_triggers(
+            '叠加', (off_eff, off_eff), (off_eff, off_eff), mapping, (False, False),
+            lambda i: app.effect_vibration(4, 30), None, (None, None), {'L': 145, 'R': 170},
+            False, False, 'other', None, None, True,
+            mech_mode='overclock', mech_effects=(mech_l, mech_r),
+        )
+        self.assertEqual(srcs3, ('mech', 'mech'))
+        self.assertEqual(effs3, (mech_l, mech_r))
+        self.assertEqual(gates3, {'L': None, 'R': None})
+
+    def test_event_fx_clear_vision_clears_speaker_fields(self):
+        from unittest.mock import Mock
+        fx = EventFX(app.DEFAULTS)
+        fx.speaker_until = 99999
+        fx.follow = (1, 2, 3)
+        fx.regrab = (4, 5, 6)
+        fx.speaker_eq = 'test'
+        tail = Mock()
+        fx.sound_tail = tail
+        fx.clear_vision()
+        self.assertEqual(fx.speaker_until, 0)
+        self.assertIsNone(fx.follow)
+        self.assertIsNone(fx.regrab)
+        self.assertIsNone(fx.speaker_eq)
+        tail.disarm.assert_called_once()
 
 
 if __name__ == '__main__':

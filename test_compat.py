@@ -764,10 +764,19 @@ def test_audio_reset_and_failed_start_cleanup():
 
 
 def test_speaker_route_recovers_after_native_audio_goes_quiet():
-    from ps5_haptics_app import speaker_route
+    from haptic_dsp import SPEAKER_MODES
+    from ps5_haptics_app import NATIVE_SPK_BASE, speaker_route
 
+    assert SPEAKER_MODES == ('关闭', '仅技能提示音', '特殊事件', '全部游戏声')
+    assert NATIVE_SPK_BASE == 1.0
+    assert speaker_route('关闭', False, True, True) == '关闭'
+    assert speaker_route('全部游戏声', True, True, True) == '全部游戏声'
+    assert speaker_route('仅技能提示音', False, True, False) == '游戏原生'
+    assert speaker_route('仅技能提示音', False, False, True) == '游戏接管'
+    assert speaker_route('仅技能提示音', True, False, False) == '静默'
+    assert speaker_route('仅技能提示音', False, False, False) == '技能提示音'
     assert speaker_route('特殊事件', False, True, False) == '游戏原生'
-    assert speaker_route('特殊事件', False, False, False) == '全部游戏声'
+    assert speaker_route('特殊事件', False, False, False) == '特殊事件'
     assert speaker_route('特殊事件', False, False, True) == '游戏接管'
     assert speaker_route('特殊事件', True, False, False) == '静默'
     assert speaker_route('游戏原生', False, False, False) == '游戏原生'
@@ -2178,7 +2187,7 @@ def test_v240_vision_contract():
     import selfcheck
     import ui_scifi as ui
 
-    assert about.VERSION == '2.4.0'
+    assert about.VERSION == '2.5.0'
     defaults = dict(ww_capture_backend='auto', ww_hdr_mode='auto', ww_hdr_ui_nits=0,
                     ww_window_guard=True, ww_menu_guard=True, ww_renodx_auto=True,
                     ww_hdr_drop_recovery=True, ww_concerto_fx=True, ww_boss_fx=True,
@@ -2286,7 +2295,56 @@ def test_v240_vision_contract():
                 assert node.attr != 'gate', path.name
 
 
+def test_v250_i18n_and_mech_contract():
+    import ctypes
+    import re
+    from unittest.mock import patch
+    import i18n
+    from event_fx import EventFX, LightHint
+    from ww_rules import MECH_RULE_NAMES, HINT_RULES, hint_enabled
+    import ps5_haptics_app as app
+
+    # 显式硬编码断言繁中正字修正，绝不用 _traditional() 自测。
+    original = i18n.LANG
+    try:
+        assert i18n._traditional('战斗') == '戰鬥'
+        assert i18n._traditional('游戏') == '遊戲'
+        i18n.set_lang('zh-TW')
+        assert i18n.tr('战斗') == '戰鬥'
+        assert i18n.tr('进入 Boss 战') == '進入 Boss 戰'
+        # 港台系统语言码识别。
+        for lid, expected in ((0x0404, 'zh-TW'), (0x0C04, 'zh-TW'), (0x1004, 'zh-TW'), (0x1404, 'zh-TW'),
+                              (0x0804, 'zh'), (0x0411, 'ja'), (0x0412, 'ko'), (0x0409, 'en')):
+            with patch.object(ctypes.windll.kernel32, 'GetUserDefaultUILanguage', return_value=lid):
+                assert i18n.system_lang() == expected, (hex(lid), expected)
+        # 5 国语言扬声器动态状态无中英混拼。
+        cjk = re.compile(r'[\u4e00-\u9fff]')
+        for lang in ('zh', 'zh-TW', 'en', 'ja', 'ko'):
+            i18n.set_lang(lang)
+            spk_label = i18n.tr('游戏未使用手柄扬声器，已切换全部游戏声')
+            rendered = i18n.tr(f"{spk_label}  ·  电平 {'▮' * 4:<12} 0.35  ·  延迟 12 ms  ·  断流 0")
+            assert 'Game没用' not in rendered
+            if lang == 'en':
+                assert not cjk.search(rendered), rendered
+            elif lang == 'zh-TW':
+                assert '戰鬥' == i18n.tr('战斗')
+                assert '遊戲未使用控制器喇叭' in rendered
+    finally:
+        i18n.set_lang(original)
+    # 隧铠事件规则与灯条色。
+    assert set(MECH_RULE_NAMES) <= set(HINT_RULES)
+    for k in ('mech_enter', 'mech_flight', 'mech_overclock'):
+        assert k in LightHint.COLORS
+    fx_on = EventFX(dict(app.DEFAULTS, ww_mech_fx=True))
+    fx_off = EventFX(dict(app.DEFAULTS, ww_mech_fx=False))
+    assert hint_enabled(dict(ww_mech_fx=True), 'mech_enter')
+    assert not hint_enabled(dict(ww_mech_fx=False), 'mech_enter')
+    assert fx_on.feed('ww', 'mech_enter', 'ground') == 'mech_enter'
+    assert fx_off.feed('ww', 'mech_enter', 'ground') is None
+
+
 if __name__ == '__main__':
+    test_v250_i18n_and_mech_contract()
     test_v240_vision_contract()
     test_trigger_short_write()
     test_silent_source_releases_audio_triggers(retry_release=True)

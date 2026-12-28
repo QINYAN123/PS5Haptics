@@ -30,6 +30,7 @@ from ww_scene import Scene, classify, interval
 from ww_window import WindowTracker
 from ww_skill_visual import gamepad_score
 from ww_bike import BikeHud, HUD_BOXES, HUD_TTL, MENU_SUPPRESSED
+from ww_mech import MechHud, MECH_HUD_TTL
 
 REF_W, REF_H = 3840, 2160
 ROIS = {                     # x, y, w, h at 3840x2160 (ok-ww box_resonance / box_echo / box_liberation)
@@ -40,14 +41,22 @@ ROIS = {                     # x, y, w, h at 3840x2160 (ok-ww box_resonance / bo
 FORTE_ROI = (2221, 1993, 120, 23)   # ok-ww forte_full box (2251..2311 x 1993..2016), a little wider
 # Gamepad HUD (in combat with a controller): skill buttons are a column of round icons at the right,
 # each with a button badge ("L2" echo, "R2" liberation, "R1" ...). The column shifts by one slot with
-# the character, so the badges are read with OCR every 0.5 s to find where L2 / R2 currently are.
+# the character; scan by elapsed time as well as frame count to follow L2 / R2 at variable FPS.
 PAD_X = 3550                           # icon centre x
 PAD_SLOTS = (1320, 1530, 1740, 1950)   # possible icon centre y
 PAD_BADGE_X = 3672                     # badge centre x
 PAD_HALF = 80                          # icon box half size
 PAD_RING = (74, 96)                    # liberation energy ring radius range
 PAD_REGION = (PAD_X - 100, PAD_SLOTS[0] - 100, PAD_BADGE_X + 50, PAD_SLOTS[-1] + 100)
-CONTROL_HUD_GRACE = 0.45       # tolerate two missed badge scans during a character swap
+CONTROL_HUD_GRACE = 0.45       # input-only mode samples every 0.18 s
+_L2_STRONG = frozenset(('L2', '12', 'I2', '|2', '22'))
+_L2_BADGES = _L2_STRONG | frozenset(('2',))
+BADGE_SCAN_INTERVAL = 0.35
+BADGE_MISS_MIN_INTERVAL = 0.25
+WEAK_BADGE_RENEW_S = 1.2
+MENU_HUD_GRACE = 1.10
+MENU_BADGE_MISSES = 2
+SKILL_HUD_TTL = 1.0           # skills only; bike remapping keeps its independent 0.30 s lease
 CAST_WINDOW = 0.6
 # character switch (D-pad up / right / left on the gamepad HUD): the other character's skills show up at once,
 # so scan fast for a moment and forget the previous character's countdowns instead of waiting them out
@@ -74,7 +83,7 @@ def badge_layout(labels):
     norm = [t.upper().replace(' ', '') for t in labels]
     r2 = next((i for i, t in enumerate(norm) if 'R' in t and t.endswith('2')), None)
     if r2 is None:
-        r1 = next((i for i, t in enumerate(norm) if 'R' in t and t.endswith('1')), None)
+        r1 = next((i for i, t in enumerate(norm) if t in ('R1', 'R') or ('R' in t and t.endswith('1'))), None)
         if r1 is not None and r1 >= 1 and norm[r1 - 1].endswith('2'):
             r2 = r1 - 1
     if r2 is None or r2 == 0:
@@ -291,12 +300,16 @@ class WWVision:
         """inputs(): returns the L2/R2 values seen by the game (0..1). mem(): MB, for diagnostics."""
         self.inputs = inputs; self.period = 1.0 / fps; self.mem = mem
         self.bike = BikeHud() if bike else None
+        self.mech = MechHud()
+        self._last_mech_mode = 'other'
+        self._mech_events = collections.deque(maxlen=32)
         self.cfg = dict(cfg or {})
         self.hwnd = hwnd
         self.tracker = tracker or (WindowTracker() if camera is None else None)
         self.capture = capture or Capture(self.cfg)
         self.window = None
         self.scene = Scene.INACTIVE
+        self._ult_frozen = False
         self.frame = None
         self._frame_id = -1
         self.menu_guard = menu_guard and self.cfg.get('ww_menu_guard', True)
@@ -316,6 +329,9 @@ class WWVision:
         self.skill_icons = skill_icons
         self.context_seen = -9.0
         self.context_scan = -9.0
+        self._badge_misses = 0
+        self._last_badge_miss_at = -9.0
+        self._menu_badge_suppressed = False
         self.input_log = collections.deque(maxlen=64)
         self.physical_presses = [None, None]
         self.switch_time = -9.0
@@ -471,24 +487,53 @@ class WWVision:
                 slot = PAD_SLOTS.index(self.pad[skill])
                 labels[slot] = read(slot)
                 checked.add(slot)
-        # If the previous pair is still explicitly L2/R2, its position is confirmed.
-        # Otherwise read the remaining slots in this same frame (e.g. after a switch).
-        if self.pad is None or any(labels[PAD_SLOTS.index(self.pad[skill])].upper().replace(' ', '') != badge
-                                   for skill, badge in (('echo', 'L2'), ('liberation', 'R2'))):
+        # Strong L2 lookalikes with an explicit R2 fix the pair without two extra OCR calls.
+        # A lone '2' needs a wider scan to check its neighbouring R1 in this frame.
+        def norm(value):
+            return value.upper().replace(' ', '')
+
+        if (self.pad is None or norm(labels[PAD_SLOTS.index(self.pad['echo'])]) not in _L2_STRONG
+                or norm(labels[PAD_SLOTS.index(self.pad['liberation'])]) != 'R2'):
             for slot in range(len(labels)):
                 if slot not in checked:
                     labels[slot] = read(slot)
         lay = badge_layout(labels)
-        if lay:
-            self.pad = {k: PAD_SLOTS[i] for k, i in lay.items()}; self.pad_time = now
+        normalized = [norm(value) for value in labels]
         self.layout = '|'.join(labels)
-        normalized = [value.upper().replace(' ', '') for value in labels]
-        confirmed = lay is not None and normalized[lay['echo']] == 'L2' and normalized[lay['liberation']] == 'R2'
-        self.lib_badges_until = now + 0.65 if confirmed else 0.0
-        # A clipped L on the Echo badge is common. Require an explicit R2 anchor.
-        if lay and normalized[lay['liberation']] == 'R2' and normalized[lay['echo']] in ('L2', '2'):
+        confirmed = context_ok = False
+        if lay is not None:
+            echo_lbl, lib_lbl = normalized[lay['echo']], normalized[lay['liberation']]
+            next_slot = lay['liberation'] + 1
+            r1_anchor = next_slot < len(normalized) and normalized[next_slot] in ('R1', 'R')
+            r2_ok = lib_lbl == 'R2' or (r1_anchor and lib_lbl == '2')
+            l2_ok = echo_lbl in _L2_BADGES
+            l2_strong = echo_lbl in _L2_STRONG
+            confirmed = r2_ok and (l2_strong or (r1_anchor and l2_ok))
+            context_ok = r2_ok and l2_ok
+        # 仅在校验通过后才提交新布局，防止 XX2|R2 等噪声污染 self.pad / self.pad_time 或误清 after_bike。
+        if context_ok:
+            self.pad = {k: PAD_SLOTS[i] for k, i in lay.items()}
+            self.pad_time = now
+        elif self.pad is not None and 0 <= now - self.context_seen <= WEAK_BADGE_RENEW_S:
+            # 2-slot 弱角标（如 ''|''|'2'|'R2' 与 ''|''|'L2'|'2'）仅对刚确认的同槽布局短时续期，不刷新 context_seen。
+            echo_idx = PAD_SLOTS.index(self.pad['echo'])
+            lib_idx = PAD_SLOTS.index(self.pad['liberation'])
+            e_lbl, l_lbl = normalized[echo_idx], normalized[lib_idx]
+            other_conflict = any(normalized[i] in ('L2', 'R2', '12', 'I2', '|2', '22')
+                                 for i in range(len(normalized)) if i not in (echo_idx, lib_idx))
+            if (not other_conflict
+                    and ((e_lbl in _L2_BADGES and l_lbl == 'R2')
+                         or (e_lbl in _L2_STRONG and l_lbl == '2'))):
+                self.pad_time = now
+        self.lib_badges_until = now + 1.25 if confirmed else 0.0
+        if context_ok:
             self.context_seen = now
             self._seen_pad = True
+            self._badge_misses = 0
+            self._last_badge_miss_at = -9.0
+        elif self._badge_misses == 0 or now - self._last_badge_miss_at >= BADGE_MISS_MIN_INTERVAL:
+            self._badge_misses += 1
+            self._last_badge_miss_at = now
         self.context_scan = now
 
     def _badge_white_scale(self, frame):
@@ -545,12 +590,19 @@ class WWVision:
             in_cd = self.cd[k] is not None or (now - t_cd < keep and v_cd > 0.8)
             raw = not in_cd
             if k == 'liberation':
+                # A single missed badge scan must not drop a lit conditional R2 during
+                # the next two capture ticks. Recheck the actual glyph and cooldown:
+                # this carries an already-ready trigger, never arms a new one.
+                keep_lit = (self._badge_misses == 1 and self.final[k].state
+                            and self.lit_on.get(k, False) and not self._menu_badge_suppressed
+                            and 0 <= now - self.context_seen <= MENU_HUD_GRACE)
                 raw = raw and icon_lit(*self.lib_disc, self.ring_val[k], self.lit_on.get(k, False),
-                                       confirmed_badges=confirmed)
+                                       confirmed_badges=confirmed or keep_lit)
                 white, dark = self.lib_disc
                 if not raw and not in_cd and confirmed and dark >= 0.15 and white <= 0.55:
                     score = gamepad_score(frame, cx, cy, round(96 * self.sx), k)
                     raw = score is not None and score >= (0.65 if self.ring_val[k] >= 0.93 else 0.80)
+                raw = bool(raw)  # NumPy glyph statistics may produce np.bool_ instead of bool.
                 self.lit_on[k] = raw
                 # Debounced already requires two frames. Keep one readiness debounce
                 # for R2 instead of stacking it after another 0.4 s hold.
@@ -613,7 +665,57 @@ class WWVision:
             if self.menu_guard and self.freeze.start is None and now > self.freeze.candidate:
                 self.visual_menu = hidden and self.frame is not None
         menu = self._menu_open(now)
-        self.scene = Scene.EXPLORE
+        menu_suppressed = getattr(self, '_menu_badge_suppressed', False)
+        next_scene = Scene.MENU_SUPPRESSED if (self.menu_guard and (menu or menu_suppressed)) else Scene.EXPLORE
+        mech = getattr(self, 'mech', None)
+        mech_mode = 'other'
+        if mech is not None and not menu:
+            try:
+                mech.update(frame, self._pad_xy, now, frame_id)
+                mech_mode, _ = mech.current(now)
+                for ev in mech.poll_events():
+                    self._mech_events.append(ev)
+            except Exception as exc:
+                self.degraded = 'mech ' + type(exc).__name__
+                mech.reset()
+                mech_mode = 'other'
+        elif mech is not None and menu:
+            mech.reset()
+        if mech is not None and mech_mode != self._last_mech_mode:
+            self._last_mech_mode = mech_mode
+            if self.trace is not None:
+                self.trace.write(f'{int(time.time() * 1000)}\tmech\t{mech_mode}\n')
+                self.trace.flush()
+        if mech_mode != 'other':
+            # 隧铠激活时抑制普通角色技能状态与普通施法事件，防止 L2/R2/R1 误识别。
+            if self.bike is not None:
+                self.bike.reset()
+            self._reset_detectors()
+            self.context_seen = self.context_scan = -9.0
+            self._badge_misses = 0
+            self._last_badge_miss_at = -9.0
+            self._menu_badge_suppressed = False
+            self.pad = None
+            self.pad_time = -9.0
+            self.cd_last.clear()
+            self.cd = dict.fromkeys(ROIS)
+            self.cd_seen = dict.fromkeys(ROIS, False)
+            self.ready_since.clear()
+            self.lib_badges_until = 0.0
+            self.lit_on.clear()
+            self.pre_press.clear()
+            self.forte = ForteState()
+            self.icons = {k: IconState() for k in ROIS}
+            self.final = {k: Debounced(2) for k in ROIS}
+            self.events.clear()
+            self.settle_presses.clear()
+            self.after_bike = False
+            self._ult_frozen = False
+            self.scene = Scene.EXPLORE
+            self.prev_in.update(L=l2, R=r2)
+            self.last_press.update(L=-9.0, R=-9.0)
+            self.frames += 1
+            return
         if self.bike is not None or menu:
             with self._input_lock:
                 left_since = self.left_since
@@ -648,9 +750,12 @@ class WWVision:
                 self.trace.write(f'{int(time.time() * 1000)}\tbike\t{mode}\n')
                 self.trace.flush()
             if mode != 'other':
-                self.scene = classify(menu=menu, bike=True)
+                next_scene = classify(menu=menu, bike=True)
                 self._reset_detectors()
                 self.context_seen = self.context_scan = -9.0
+                self._badge_misses = 0
+                self._last_badge_miss_at = -9.0
+                self._menu_badge_suppressed = False
                 self.settle_presses.clear()
                 self.input_log.clear()
                 self.scanned_switch = self.switch_request
@@ -676,14 +781,21 @@ class WWVision:
                 self.after_bike = True
                 self.prev_in.update(L=l2, R=r2)
                 self.last_press.update(L=-9.0, R=-9.0)
+                self._ult_frozen = False
+                self.scene = next_scene
                 self.frames += 1
                 return
         if self.skill_icons and self.cfg.get('ww_freeze_compensation') and self._frozen(frame, now, hidden):
+            if not self.freeze.expired:
+                self._ult_frozen = True
+                self.scene = Scene.ULT_FREEZE
             self.prev_in.update(L=l2, R=r2)
             self.frames += 1
             return
         if not self.skills:
             self.after_bike = False
+            self._ult_frozen = False
+            self.scene = next_scene
             self.frames += 1
             return
         if self.after_bike:
@@ -697,6 +809,8 @@ class WWVision:
                 self.scanned_switch = self.switch_request
                 self.scanned_liberation = self.liberation_rescan
                 self.prev_in.update(L=l2, R=r2)
+                self._ult_frozen = False
+                self.scene = next_scene
                 self.frames += 1
                 return
         if not self.skill_icons:
@@ -715,6 +829,9 @@ class WWVision:
                     self.trace.flush()
             self.scanned_switch = self.switch_request
             self.scanned_liberation = self.liberation_rescan
+            self._ult_frozen = False
+            self.scene = (Scene.MENU_SUPPRESSED if (self.menu_guard and self._menu_badge_suppressed and self.context_seen != now)
+                          else Scene.EXPLORE)
             self.frames += 1
             return
         request = self.switch_request
@@ -742,12 +859,17 @@ class WWVision:
             self.settle_presses.update(presses)
             # Never cache cooldowns from the outgoing character during the animation.
             self.prev_in.update(L=l2, R=r2)
+            self._ult_frozen = False
+            self.scene = next_scene
             self.frames += 1
             return
         if self.settle_presses:
             presses = {**{s: t for s, t in self.settle_presses.items() if now - t <= CAST_WINDOW}, **presses}
             self.settle_presses.clear()
         self._read_skills(frame, now, l2, r2, presses)
+        self._ult_frozen = False
+        self.scene = (Scene.MENU_SUPPRESSED if (self.menu_guard and self._menu_badge_suppressed and self.context_seen != now)
+                      else Scene.EXPLORE)
 
     def _on_switch(self, hat, now, pressed_at):
         self.concerto = Concerto()
@@ -789,7 +911,9 @@ class WWVision:
         if self.recorder is not None and self.forte_box is not None:
             self.recorder.add(frame, self.boxes, self.forte_box, l2, r2)
         refresh = self.refresh_badges_after is not None and now >= self.refresh_badges_after
-        if self.ocr and self.skill_icons and (refresh or self.frames % 5 == 0):
+        badge_due = (refresh or self._menu_badge_suppressed
+                     or now - self.context_scan >= BADGE_SCAN_INTERVAL or self.frames % 5 == 0)
+        if self.ocr and self.skill_icons and badge_due:
             self._pad_update(frame, now)
             if refresh:
                 self.refresh_badges_after = None
@@ -850,6 +974,9 @@ class WWVision:
                 if ready:
                     self.events.append(('ww', k, 'ready'))
                 elif SIDE_OF.get(k) and now - self.last_press[SIDE_OF[k]] <= CAST_WINDOW:
+                    # 严禁仅因角标 TTL 过期导致 R2 消失就伪造 liberation cast 并进入 ULT_FREEZE。
+                    if k == 'liberation' and pad_on and now >= self.lib_badges_until and self.cd.get('liberation') is None:
+                        continue
                     self._cast(k, now)
             # A HUD transition can empty the highlighted pixels without an attack.
             if forte_ev and not flips and (self.buttons is None or (
@@ -930,11 +1057,19 @@ class WWVision:
         self.freeze.reset()
 
     def _inactive(self):
+        self._ult_frozen = False
         self.scene = Scene.INACTIVE
         self.visual_menu = self.after_bike = False
         self.blank_frame = True
         self._seen_pad = False
         self.context_seen = self.context_scan = self.pad_time = -9.
+        self._badge_misses = 0
+        self._last_badge_miss_at = -9.0
+        self._menu_badge_suppressed = False
+        self._last_mech_mode = 'other'
+        self._mech_events.clear()
+        if self.mech is not None:
+            self.mech.reset()
         self.provisional_until = self.liberation_provisional_until = self.burst_until = -9.
         self.settle_until = self.liberation_settle_until = -9.
         self.scanned_switch = self.switch_request
@@ -989,7 +1124,6 @@ class WWVision:
                 crop = None
             countdown = self._cooldown('liberation', crop) if crop is not None and crop.size else None
         if freeze.update(now, hidden, countdown):
-            self.scene = Scene.ULT_FREEZE
             return True
         if freeze.expired:
             self._inactive()
@@ -1076,7 +1210,7 @@ class WWVision:
         if self.stop_ev.is_set():
             return
         if ctx is None:
-            if self.last_frame is None or now - self.last_frame >= HUD_TTL:
+            if self.last_frame is None or now - self.last_frame >= SKILL_HUD_TTL:
                 self._inactive()
             return
         if ctx.generation != w.generation or self.tracker.poll() != w:
@@ -1103,15 +1237,30 @@ class WWVision:
                 image[y:y+fh, x:x+fw] = ctx.regions['forte']
                 hud = image
             self.step(hud, now, ctx.frame_id)
-            if (self.menu_guard and self.scene == Scene.EXPLORE and self._seen_pad and self.ocr
-                    and now - self.context_seen > CONTROL_HUD_GRACE and now >= self.settle_until):
+            grace = MENU_HUD_GRACE if self.skill_icons else CONTROL_HUD_GRACE
+            need_misses = MENU_BADGE_MISSES if self.skill_icons else 1
+            if self.menu_guard and self._menu_badge_suppressed:
+                if self.context_seen == now:
+                    self._menu_badge_suppressed = False
+                    self.visual_menu = False
+                    self.scene = Scene.EXPLORE
+                else:
+                    self.scene = Scene.MENU_SUPPRESSED
+                    self.visual_menu = True
+                    self.events.clear()
+            elif (self.menu_guard and self.scene == Scene.EXPLORE and self._seen_pad and self.ocr
+                    and self._badge_misses >= need_misses and now - self.context_seen > grace
+                    and now >= self.settle_until):
                 # A textured menu can hide all previously confirmed controller badges.
-                self.scene = Scene.MENU_SUPPRESSED
+                self._menu_badge_suppressed = True
                 self.visual_menu = True
+                self.scene = Scene.MENU_SUPPRESSED
                 self.events.clear()
                 self._reset_detectors()
                 if self.bike is not None:
                     self.bike.reset()
+                if self.mech is not None:
+                    self.mech.reset()
             self._detect(ctx)
         finally:
             self.frame = None
@@ -1123,6 +1272,7 @@ class WWVision:
                            scene=self.scene.value, bound=self.window is not None,
                            generation=self.window.generation if self.window else 0,
                            frame_id=self._frame_id, bike=self.bike.state[0] if self.bike else 'other',
+                           mech=self._last_mech_mode,
                            concerto=self.concerto.full, boss=self.boss.active)
 
     def _loop(self, previous=None):
@@ -1204,10 +1354,14 @@ class WWVision:
         return self.menu_guard and (self.visual_menu or (since is not None and now - since >= HOLD_S))
 
     def reset_input_state(self):
-        """手柄断连/重连/重置时清空挂起的十字键状态，避免长按静音锁死。"""
+        """手柄断连/重连/重置时清空挂起的十字键与隧铠状态，避免长按静音锁死。"""
         with self._input_lock:
             self.input_hat = 8
             self.left_since = None
+        self._last_mech_mode = 'other'
+        self._mech_events.clear()
+        if self.mech is not None:
+            self.mech.reset()
 
     def notify_hat(self, hat, stamp=None):
         """左键在松开时确认短按，长按才进入轮盘保护。其余方向仍按下即响应。"""
@@ -1313,11 +1467,24 @@ class WWVision:
 
     def poll(self):
         out = []
+        if self.mech is not None:
+            for ev in self.mech.poll_events():
+                self._mech_events.append(ev)
+        while self._mech_events:
+            out.append(self._mech_events.popleft())
         while True:
             try:
                 out.append(self.events.popleft())
             except IndexError:
                 return out
+
+    def mech_state(self, now=None):
+        """返回当前隧铠模态：'other' | 'ground' | 'overclock' | 'flight'。"""
+        now = time.monotonic() if now is None else now
+        if self.stop_ev.is_set() or self._menu_open(now) or self.blank_frame or self.mech is None:
+            return 'other'
+        mode, _ = self.mech.current(now)
+        return mode
 
     def bike_state(self):
         now = time.monotonic()
@@ -1338,10 +1505,12 @@ class WWVision:
     def states(self, now=None):
         """Trigger output. A provisional switch never changes the vision events."""
         now = time.monotonic() if now is None else now
-        if (self.scene == Scene.ULT_FREEZE or self.blank_frame or self.after_bike or self.stop_ev.is_set() or self._menu_open(now)
+        if (self.scene == Scene.ULT_FREEZE or self._ult_frozen or self.blank_frame or self.after_bike
+                or self.stop_ev.is_set() or self._menu_open(now) or self._menu_badge_suppressed
+                or self._last_mech_mode != 'other'
                 or (self.thread is not None and not self.thread.is_alive())
                 or ((self.thread is not None or self.bike is not None)
-                    and (self.last_frame is None or now - self.last_frame >= HUD_TTL))):
+                    and (self.last_frame is None or now - self.last_frame >= SKILL_HUD_TTL))):
             return dict.fromkeys(self.final)
         if not self.skill_icons:
             states = dict.fromkeys(self.final)

@@ -1,12 +1,12 @@
 """Version, author and project links (sidebar, update check, docs, release packaging)."""
-VERSION = '2.4.0'
-RELEASE_TITLE = '鸣潮 4.0 增强版'
+VERSION = '2.5.0'
+RELEASE_TITLE = '鸣潮 4.0 隧铠与定向扬声器版'
 RELEASE_HIGHLIGHTS = [
-    '左右扳机独立协同，原生优先，空闲侧增强',
-    '原生触感直连时，自动调低声音触感',
-    '默认开启技能识别、协奏、Boss 和灯条提示',
-    '新增 RenoDX HDR 与 DLSS 5 设置指南',
-    '影之刃零取消事件 Mod 适配，保留原生透传支持',
+    '新增鸣潮 4.0 隧铠（先锋者）识别、三态扳机与握把灯条反馈',
+    '新增手柄定向扬声器：平时静音，支持技能提示音与释放台词窗口',
+    '修复短时掉帧截断技能、菜单切人解除静音与演出跨线程闪断',
+    '兼容 22/R 等实机角标误差，校验通过后才更新 HUD 布局',
+    '修正繁中错字与港台系统语言识别，补齐五国语言状态文案',
 ]
 AUTHOR = '轻言black'
 GITHUB_USER = 'QINYAN123'

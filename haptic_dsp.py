@@ -555,10 +555,10 @@ class HapticEngine:
         return out_l, out_r, trig
 
 
-SPEAKER_MODES = ('关闭', '全部游戏声', '特殊事件')
+SPEAKER_MODES = ('关闭', '仅技能提示音', '特殊事件', '全部游戏声')
 SPEAKER_EQS = ('原味',)
 SPEAKER_MODE_ALIAS = {'全部游戏声音': '全部游戏声', '原声': '全部游戏声', '冲击声': '特殊事件', '仅关键事件': '特殊事件', '仅大招/特殊技': '特殊事件',
-                      '智能增强': '全部游戏声'}
+                      '智能增强': '全部游戏声', '技能提示音': '仅技能提示音'}
 
 
 class RawSpeaker:

@@ -73,6 +73,9 @@ def test_hdr_like():
 
 
 def test_rules_and_state_triggers():
+    from ds_hid import effect_weapon
+    assert STATE_TRIGGERS['L'] == ('echo', effect_weapon(2, 5, 5), 145)
+    assert STATE_TRIGGERS['R'] == ('liberation', effect_weapon(3, 6, 7), 170)
     cfg = dict(DEFAULT_CONFIG); cfg['log_dir'] = '.'
     fx = EventFX(cfg)
     assert fx.feed('ww', 'liberation', 'cast') == '大招释放'

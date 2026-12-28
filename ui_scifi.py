@@ -782,6 +782,16 @@ def vision_status(ww):
 
 def ww_status_text(stats):
     parts = [vision_status(stats.get('ww'))]
+    ww = stats.get('ww')
+    status = ww[3] if ww and len(ww) > 3 and isinstance(ww[3], dict) else {}
+    mech_mode = stats.get('ww_mech') or status.get('mech') or 'other'
+    mech_labels = {
+        'ground': '隧铠 · 地面',
+        'overclock': '隧铠 · 超频',
+        'flight': '隧铠 · 飞行',
+    }
+    if mech_mode in mech_labels:
+        parts.append(tr(mech_labels[mech_mode]))
     if 'native' in stats.get('ww_trig_source', ()):
         parts.append(tr('4.0 原生扳机协同中'))
     if stats.get('ww_native_haptics'):
@@ -831,7 +841,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         'grip_gain': tk.DoubleVar(value=cfg['grip_gain'] * 100), 'trigger_gain': tk.DoubleVar(value=cfg['trigger_gain'] * 100),
         'skip_center': tk.BooleanVar(value=cfg['skip_center']), 'foreground_exe': tk.StringVar(value=cfg['foreground_exe']),
         'mode': tk.StringVar(value=cfg['mode']), 'fusion': tk.StringVar(value=FUSION_ALIAS.get(cfg['fusion'], cfg['fusion'])),
-        'rumble_gain': tk.DoubleVar(value=cfg['rumble_gain'] * 100), 'speaker_mode': tk.StringVar(value={'仅大招/特殊技': '仅关键事件', '智能增强': '全部游戏声音'}.get(cfg['speaker_mode'], cfg['speaker_mode'])),
+        'rumble_gain': tk.DoubleVar(value=cfg['rumble_gain'] * 100), 'speaker_mode': tk.StringVar(value=SPEAKER_MODE_ALIAS.get(cfg['speaker_mode'], cfg['speaker_mode'])),
         'speaker_volume': tk.DoubleVar(value=cfg['speaker_volume'] * 100), 'speaker_gain': tk.DoubleVar(value=cfg.get('speaker_gain', 1.5) * 100),
         'record_native': tk.BooleanVar(value=cfg.get('record_native', False)),
         'event_fx': tk.BooleanVar(value=cfg.get('event_fx', True)), 'ww_vision': tk.BooleanVar(value=cfg.get('ww_vision', True)),
@@ -839,6 +849,9 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         'ww_skill_shadow': tk.BooleanVar(value=cfg.get('ww_skill_shadow', False)),
         'ww_bike_swap': tk.BooleanVar(value=cfg.get('ww_bike_swap', True)),
         'ww_bike_audio': tk.BooleanVar(value=cfg.get('ww_bike_audio', True)),
+        'ww_mech_fx': tk.BooleanVar(value=cfg.get('ww_mech_fx', True)),
+        'ww_speaker_chime': tk.BooleanVar(value=cfg.get('ww_speaker_chime', True)),
+        'ww_speaker_voice': tk.BooleanVar(value=cfg.get('ww_speaker_voice', True)),
         'ww_click_gate': tk.BooleanVar(value=cfg.get('ww_click_gate', True)), 'game_profiles': tk.BooleanVar(value=cfg.get('game_profiles', True)), 'capture': tk.StringVar(value=cfg.get('capture', '自动')), 'speaker_scene': tk.BooleanVar(value=cfg.get('speaker_scene', True)),
     }
     PCT = ('grip_gain', 'trigger_gain', 'rumble_gain', 'speaker_volume', 'speaker_gain', 'cinema_rumble', 'cinema_kick', 'cinema_trigger',
@@ -1442,6 +1455,9 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     Toggle(p.body, '鸣潮识别对照记录', V['ww_skill_shadow'], '在日志记录新模型和现有技能判定的分歧。配合「按技能图标就绪」使用，重启触感引擎生效。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '科考摩托 R1／R2 互换', V['ww_bike_swap'], '原生透传识别到科考摩托的 R1 加速提示时，实体 R2 加速，实体 R1 执行原 R2 动作。离开摩托界面恢复。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '摩托氮气随声音增加阻力', V['ww_bike_audio'], '使用鸣潮进程声音的 45–140 Hz 低频调节 R2 阻力。没有进程声音时使用基础阻力。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
+    Toggle(p.body, '隧铠增强适配', V['ww_mech_fx'], '识别鸣潮 4.0 隧铠地面、超频和飞行模态，提供独立握把、灯条与扳机反馈（原生扳机优先，停用摩托换键）。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
+    Toggle(p.body, '技能提示音', V['ww_speaker_chime'], '大招就绪、声骸就绪、协奏满环与隧铠切态时，通过手柄扬声器播放清脆提示音。平时保持静音。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
+    Toggle(p.body, '释放后台词', V['ww_speaker_voice'], '「特殊事件」模式下，大招、声骸与共鸣回路释放后短暂开启人声窗口，将角色台词送到手柄扬声器。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '扳机按到咔哒点才释放', V['ww_click_gate'], '技能就绪时，扳机要按过咔哒点游戏才收到按键，不会误放技能（仅原生透传）', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '鸣潮事件特调', V['ww_fx'], '默认开启。大招、声骸和共鸣回路特殊技追加握把反馈，原生触感直连时仍保留。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
 
@@ -1788,7 +1804,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         pnl = Panel(f, '手柄扬声器', 'SPEAKER', accent=BLUE); pnl.pack(fill='x', pady=(0, px(10)))
         fr = tk.Frame(pnl.body, bg=PANEL); fr.pack(fill='x')
         tk.Label(fr, text='播放', bg=PANEL, fg=TEXT, font=(ZH, 10), width=6 if i18n.LANG == 'zh' else 10, anchor='w').pack(side='left')
-        Segmented(fr, sv['speaker_mode'], SPEAKER_MODES, cell=124, color=BLUE, rec='特殊事件' if sc == '游戏' else '全部游戏声').pack(side='left')
+        Segmented(fr, sv['speaker_mode'], SPEAKER_MODES, cell=104, color=BLUE, rec='特殊事件' if sc == '游戏' else '全部游戏声').pack(side='left')
         fr = tk.Frame(pnl.body, bg=PANEL); fr.pack(fill='x', pady=(px(8), 0))
         tk.Label(fr, text='输出到', bg=PANEL, fg=TEXT, font=(ZH, 10), width=6 if i18n.LANG == 'zh' else 10, anchor='w').pack(side='left')
         Segmented(fr, sv['speaker_output'], ('扬声器', '耳机孔'), cell=124, color=BLUE, rec='扬声器').pack(side='left')
@@ -1798,9 +1814,9 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         Slider(pnl.body, '音量增益', sv['speaker_gain'], 50, 800, color=BLUE, step=10,
                hint='默认 1.5x；偏小可调高（最高 8.0x），偏大或爆音可调低', fmt=lambda v: f'{v / 100:.1f}x').pack(fill='x', pady=(px(4), 0))
         tk.Label(pnl.body, justify='left', anchor='w', bg=PANEL, fg=DIM, font=(ZH, 9), wraplength=px(900), text=(
-            '已取消人工 EQ 和锁死高倍自动增益，直接输出原生手柄扬声器声音，并针对普通版与 Edge 精英手柄分别做硬件安全限幅防爆音。\n'
-            '全部游戏声：播放完整游戏声音；特殊事件：在原生透传下优先播放游戏自带的手柄扬声器音效，没用手柄扬声器的游戏会自动放全部游戏声。\n'
-            '音量增益：默认 1.5x，遇到偏小的游戏可手动调高（最高 8.0x），发现爆音可调低至 0.5x–1.0x。手柄插了耳机时从耳机出声。')).pack(fill='x', pady=(px(8), 0))
+            '已取消人工 EQ 和锁死高倍自动增益，并针对普通版与 Edge 精英手柄分别做硬件安全限幅防爆音。\n'
+            '仅技能提示音：平时静音，仅在技能就绪或隧铠切态时播放提示音；特殊事件：平时静音，优先透传游戏原生扬声器音效，并支持技能提示音与释放后台词窗口。\n'
+            '全部游戏声：播放完整游戏声音。音量增益默认 1.5x，爆音可调低。手柄插了耳机时从耳机出声。')).pack(fill='x', pady=(px(8), 0))
         pnl = Panel(f, '操作触感', 'CONTROLS', accent=GREEN); pnl.pack(fill='x', pady=(0, px(10)))
         grid = tk.Frame(pnl.body, bg=PANEL); grid.pack(fill='x')
         for i, (text, key, sub_text) in enumerate((('按键', 'button_haptics', '按下和松开时，对应一侧的握把轻点一下'),
@@ -3088,9 +3104,19 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
             vp = s.get('vpad')
             info['虚拟手柄'].set(f'输入转发 {vp[0]}  ·  反馈包 {vp[1]}' if vp else '—', CYAN if vp else DIM)
             spv = s.get('speaker', 0.0)
-            info['扬声器'].set(('关闭' if current.get('speaker_mode') == '关闭' else f"{s.get('spk_eff') or current.get('speaker_mode')}"
-                               f"{'（游戏没用手柄扬声器，自动全部游戏声）' if current.get('speaker_mode') == '特殊事件' and s.get('spk_eff') == '全部游戏声' else ''}  ·  电平 {'▮' * int(min(1, spv) * 12):<12} {spv:.2f}  ·  延迟 {s.get('lag_ms', 0)} ms  ·  断流 {s.get('xruns', 0)}") if run else '—',
-                             CYAN if spv > 0.02 else DIM)
+            if run:
+                spk_state = s.get('spk_eff') or current.get('speaker_mode')
+                if current.get('speaker_mode') == '关闭':
+                    spk_label = tr('关闭')
+                elif current.get('speaker_mode') == '特殊事件' and spk_state == '全部游戏声':
+                    spk_label = tr('游戏未使用手柄扬声器，已切换全部游戏声')
+                else:
+                    spk_label = tr(spk_state)
+                spk_text = (f"{spk_label}  ·  电平 {'▮' * int(min(1, spv) * 12):<12} {spv:.2f}"
+                            f"  ·  延迟 {s.get('lag_ms', 0)} ms  ·  断流 {s.get('xruns', 0)}")
+            else:
+                spk_text = '—'
+            info['扬声器'].set(spk_text, CYAN if spv > 0.02 else DIM)
             scn = current.get('scene', '游戏') if run else V['scene'].get()
             gain_v = current.get('speaker_gain', 1.5) if run else SC('speaker_gain') / 100
             info['场景'].set(f"{scn}  ·  扬声器 {current.get('speaker_mode', '') if run else SC('speaker_mode')}"
@@ -3110,7 +3136,9 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
             else:
                 hexes.update_vals(None, '切到鸣潮后自动识别技能栏' if run else '未启动')
             fxl = s.get('fx_last')
-            fxl = {'concerto_ready': '协奏已满', 'boss_enter': '进入 Boss 战'}.get(fxl, fxl)
+            fxl = {'concerto_ready': '协奏已满', 'boss_enter': '进入 Boss 战',
+                   'mech_enter': '隧铠着装', 'mech_exit': '隧铠解除',
+                   'mech_flight': '隧铠升空', 'mech_overclock': '隧铠超频'}.get(fxl, fxl)
             if fxl and fxl != ev_state['last']:
                 if ev_state['last'] is None:
                     ev_box.configure(state='normal'); ev_box.delete('1.0', 'end'); ev_box.configure(state='disabled')

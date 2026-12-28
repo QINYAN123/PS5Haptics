@@ -85,7 +85,13 @@ def rule_matches(rule, kind, fn, detail):
 
 class LightHint:
     """One bounded hint. New game LED reports always take precedence."""
-    COLORS = {'concerto_ready': (32, 145, 119), 'boss_enter': (144, 56, 32)}
+    COLORS = {
+        'concerto_ready': (32, 145, 119),
+        'boss_enter': (144, 56, 32),
+        'mech_enter': (56, 156, 224),
+        'mech_flight': (36, 208, 214),
+        'mech_overclock': (220, 48, 72),
+    }
 
     def __init__(self):
         self.until = 0.
@@ -105,7 +111,8 @@ class LightHint:
             if previous is None:
                 return
             self.restore = previous
-        self.until, self.color = now + .16, self.COLORS[event]
+        duration = .35 if event.startswith('mech_') else .16
+        self.until, self.color = now + duration, self.COLORS[event]
 
     def resolve(self, now, enabled, native_until=0., native_color=None, commit=True):
         if self.restore is None:
@@ -185,6 +192,12 @@ class EventFX:
         self.native_now = 1.
         self.trig.update(L=(None, 0), R=(None, 0))
         self.state_trig.update(L=None, R=None)
+        self.speaker_until = 0
+        self.follow = None
+        self.regrab = None
+        self.speaker_eq = None
+        if self.sound_tail is not None:
+            self.sound_tail.disarm()
 
     def cancel_hints(self):
         if 'ww_hint' in self.groups:

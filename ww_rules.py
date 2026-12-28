@@ -6,9 +6,11 @@ L_HAND = [1.0, 0.55]
 
 # side -> (skill, effect while the skill is ready, gate threshold: game sees the press past here)
 STATE_TRIGGERS = {
-    'R': ('liberation', effect_weapon(3, 6, 6), 170),
-    'L': ('echo', effect_weapon(2, 5, 4), 145),
+    'R': ('liberation', effect_weapon(3, 6, 7), 170),
+    'L': ('echo', effect_weapon(2, 5, 5), 145),
 }
+
+MECH_RULE_NAMES = ('mech_enter', 'mech_exit', 'mech_flight', 'mech_overclock')
 
 HINT_RULES = {
     'concerto_ready': {
@@ -20,10 +22,34 @@ HINT_RULES = {
         'kind': 'ww', 'name': 'boss_enter', 'fn_has': ['boss_enter'],
         'cooldown': 10000, 'group': 'ww_hint', 'priority': 10,
         'grip': [dict(freq=70, dur=90, amp=.30, attack=5, decay=36)]},
+    'mech_enter': {
+        'kind': 'ww', 'name': 'mech_enter', 'fn_has': ['mech_enter'],
+        'cooldown': 600, 'group': 'ww_mech', 'priority': 40,
+        'grip': [dict(freq=135, dur=32, amp=.58, attack=2, decay=14, pan=[1.0, 1.0]),
+                 dict(freq=68, dur=115, delay=58, amp=.68, attack=3, decay=48, pan=[1.0, 1.0])]},
+    'mech_exit': {
+        'kind': 'ww', 'name': 'mech_exit', 'fn_has': ['mech_exit'],
+        'cooldown': 400, 'group': 'ww_mech', 'priority': 30,
+        'grip': [dict(freq=150, freq_to=92, dur=55, amp=.34, attack=2, decay=24, pan=[1.0, 1.0])]},
+    'mech_flight': {
+        'kind': 'ww', 'name': 'mech_flight', 'fn_has': ['mech_flight'],
+        'cooldown': 800, 'group': 'ww_mech', 'priority': 45,
+        'grip': [dict(freq=58, freq_to=118, dur=240, amp=.22, amp_to=.64, attack=20, decay=90, pan=[1.0, 1.0])]},
+    'mech_overclock': {
+        'kind': 'ww', 'name': 'mech_overclock', 'fn_has': ['mech_overclock'],
+        'cooldown': 1000, 'group': 'ww_mech', 'priority': 50,
+        'grip': [dict(freq=195, dur=28, amp=.56, attack=1, decay=11, pan=L_HAND),
+                 dict(freq=235, dur=34, delay=66, amp=.66, attack=1, decay=14, pan=R_HAND)]},
 }
 
 
+def mech_enabled(cfg, name):
+    return name in MECH_RULE_NAMES and bool(cfg.get('ww_mech_fx', True))
+
+
 def hint_enabled(cfg, name):
+    if name in MECH_RULE_NAMES:
+        return mech_enabled(cfg, name)
     if name == 'concerto_ready':
         return bool(cfg.get('ww_concerto_fx'))
     return name == 'boss_enter' and bool(cfg.get('ww_combat_detection') and cfg.get('ww_boss_fx'))
