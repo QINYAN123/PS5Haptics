@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import json
 from pathlib import Path
+import sys
 import time
 import math
 
@@ -38,7 +39,7 @@ def normalize(pixels):
 @lru_cache(maxsize=1)
 def gamepad_models():
     try:
-        data = json.loads((Path(__file__).resolve().parent / 'models' / 'ww-skill-visual.json').read_text('utf-8'))
+        data = json.loads((Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent)) / 'models' / 'ww-skill-visual.json').read_text('utf-8'))
         models = {}
         for skill in ('echo', 'liberation'):
             model = {k: np.asarray(data[skill]['relative'][k], dtype=float)

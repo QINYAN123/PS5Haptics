@@ -32,9 +32,39 @@ class SpeakerSafety:
         self.ceiling = .95 if headset else (.68 if self.edge else .76)
         self.limited_samples = 0
         self.invalid_samples = 0
+        self.by_source = {}
         self._pending_active = False
 
-    def process(self, samples):
+    def _record_source(self, source, n, peak, limited, min_gain):
+        if n <= 0:
+            return
+        key = str(source) if source else 'default'
+        entry = self.by_source.get(key)
+        if entry is None:
+            entry = {'samples': 0, 'limited': 0, 'peak_in': 0.0, 'min_gain': 1.0}
+            self.by_source[key] = entry
+        entry['samples'] += n
+        entry['limited'] += limited
+        if peak > entry['peak_in']:
+            entry['peak_in'] = float(peak)
+        if min_gain < entry['min_gain']:
+            entry['min_gain'] = float(min_gain)
+
+    def stats_summary(self):
+        """返回分路限幅统计摘要（供周期性日志诊断）。"""
+        parts = []
+        for k, v in self.by_source.items():
+            if v['samples'] <= 0:
+                continue
+            att_db = -20.0 * math.log10(max(v['min_gain'], 1e-6)) if v['min_gain'] < 0.9999 else 0.0
+            parts.append(f"{k}:峰={v['peak_in']:.2f},限幅={v['limited']}/{v['samples']},衰减={att_db:.1f}dB")
+        return ' | '.join(parts) if parts else '无'
+
+    def reset_period_stats(self):
+        """重置周期性分路统计，保留累计 limited_samples / invalid_samples。"""
+        self.by_source.clear()
+
+    def process(self, samples, source=None):
         x = np.asarray(samples, dtype=np.float64)
         if x.ndim != 1:
             raise ValueError('speaker PCM must be mono')
@@ -47,8 +77,10 @@ class SpeakerSafety:
             x = np.nan_to_num(x, nan=0., posinf=0., neginf=0.)
             hi = float(x.max()); lo = float(x.min())
         peak = hi if hi >= -lo else -lo
+        raw_peak = peak
         attack_one = float(np.abs(self.attack_zi - self._attack_zi_one).max()) < 1e-9
         if peak < 1e-9 and (self.headset or not self.flt.active) and not self._pending_active and self.gain > 1.0 - 1e-9 and attack_one:
+            self._record_source(source, n, raw_peak, 0, 1.0)
             return np.zeros(n, dtype=np.float32)
         # Reject corrupt numeric values without poisoning persistent filter state.
         if peak > 16.0:
@@ -64,6 +96,7 @@ class SpeakerSafety:
             out = joined[:n]
             self.pending = joined[n:].copy()
             self._pending_active = jpeak >= 1e-9
+            self._record_source(source, n, raw_peak, 0, 1.0)
             return out.astype(np.float32)
         if jpeak <= self.ceiling:
             pows = self._rel_pows[:n] if n <= len(self._rel_pows) else (self.release ** np.arange(1, n + 1))
@@ -87,7 +120,10 @@ class SpeakerSafety:
                 self.gain = g
         # Spread attenuation over the lookahead, avoiding an audible gain step.
         gains, self.attack_zi = lfilter(self.attack_kernel, [1.], gains, zi=self.attack_zi)
-        self.limited_samples += int(np.count_nonzero(gains < .999))
+        limited = int(np.count_nonzero(gains < .999))
+        min_gain = float(gains.min())
+        self.limited_samples += limited
+        self._record_source(source, n, raw_peak, limited, min_gain)
         out = joined[:n] * gains
         self.pending = joined[n:].copy()
         self._pending_active = bool(float(np.abs(self.pending).max()) >= 1e-9) if len(self.pending) else False

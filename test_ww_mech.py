@@ -3,6 +3,8 @@ import datetime
 import os
 from pathlib import Path
 import unittest
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import numpy as np
@@ -13,6 +15,7 @@ from ww_mech import (
     GROUND_L2_ZONES,
     MECH_BOXES,
     MECH_HUD_TTL,
+    MECH_LOSS_CONFIRM_TTL,
     OVERCLOCK_R2_ZONES,
     R2_BURST_THRESHOLD,
     TEMPLATE_KEYS,
@@ -190,7 +193,73 @@ class MechStateMachineTests(unittest.TestCase):
         self.assertEqual(self.hud.poll_events(), [('ww', 'mech_enter', 'ground')])
         self.assertEqual(self.hud.current(5.1 + MECH_HUD_TTL - 0.01)[0], 'ground')
         self.assertEqual(self.hud.current(5.1 + MECH_HUD_TTL + 0.01), ('other', 0.0))
+        self.assertEqual(self.hud.poll_events(), [])
+        self.assertTrue(self.hud.confirmed)
+        self.assertEqual(self.hud.current(5.1 + MECH_LOSS_CONFIRM_TTL), ('other', 0.0))
         self.assertEqual(self.hud.poll_events(), [('ww', 'mech_exit', 'off')])
+
+    def test_short_loss_recovers_overclock_and_only_long_loss_emits_exit(self):
+        burst = self.compose(top=self.patches['top_mech'], l2=self.patches['l2_ground'],
+                             r2=_make_burst_patch(True))
+        self.hud.update(burst, self.pixel, 1.0, 1)
+        self.hud.update(burst, self.pixel, 1.10, 2)
+        self.assertEqual(self.hud.current(1.10)[0], 'overclock')
+        self.assertEqual(self.hud.poll_events(), [('ww', 'mech_enter', 'overclock'),
+                                                  ('ww', 'mech_overclock', 'ready')])
+        before = (self.hud.confirmed, self.hud._last_mode, self.hud._overclock_streak)
+        for now in (1.56, 5.0):
+            self.assertEqual(self.hud.snapshot(now), ('other', 0.0))
+        self.assertEqual(self.hud.current(1.56), ('other', 0.0))
+        self.hud.update(self.compose(), self.pixel, 1.57, 3)
+        self.assertEqual((self.hud.confirmed, self.hud._last_mode, self.hud._overclock_streak), before)
+        self.assertEqual(self.hud.poll_events(), [])
+        self.hud.update(burst, self.pixel, 1.60, 4)
+        self.assertEqual(self.hud.current(1.60)[0], 'overclock')
+        self.assertEqual(self.hud.poll_events(), [])
+        self.hud.expire_if_lost(1.60 + MECH_LOSS_CONFIRM_TTL - 0.001)
+        self.assertEqual(self.hud.poll_events(), [])
+        self.hud.expire_if_lost(1.60 + MECH_LOSS_CONFIRM_TTL + 0.001)
+        self.hud.current(5.0)
+        self.assertEqual(self.hud.poll_events(), [('ww', 'mech_exit', 'off')])
+
+    def test_concurrent_update_snapshot_and_events(self):
+        burst = self.compose(top=self.patches['top_mech'], l2=self.patches['l2_ground'],
+                             r2=_make_burst_patch(True))
+        normal = self.compose(top=self.patches['top_norm'])
+        start = threading.Barrier(3)
+        done = threading.Event()
+
+        def producer():
+            start.wait(5)
+            try:
+                for i in range(90):
+                    self.hud.update(normal if i % 3 == 2 else burst, self.pixel, i / 100, i)
+            finally:
+                done.set()
+
+        def reader():
+            start.wait(5)
+            while not done.wait(0.0001):
+                mode, deadline = self.hud.snapshot(0)
+                if mode == 'other':
+                    self.assertEqual(deadline, 0.0)
+                else:
+                    self.assertIn(mode, ('ground', 'overclock'))
+                    self.assertGreaterEqual(deadline, MECH_HUD_TTL)
+
+        def drain():
+            start.wait(5)
+            result = []
+            while not done.wait(0.0001):
+                result.extend(self.hud.poll_events())
+            return result + self.hud.poll_events()
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            writer, observer, events = [pool.submit(fn) for fn in (producer, reader, drain)]
+            writer.result(15)
+            observer.result(15)
+            self.assertEqual(events.result(15), [('ww', 'mech_enter', 'overclock'),
+                             ('ww', 'mech_overclock', 'ready'), ('ww', 'mech_exit', 'off')] * 30)
 
     def test_r2_burst_ratio_bgr_sensitivity(self):
         self.assertEqual(r2_burst_ratio(np.zeros((0, 0, 3), np.uint8)), 0.0)

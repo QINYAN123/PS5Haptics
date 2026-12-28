@@ -104,7 +104,7 @@ class VirtualDS4:
         self.client = self.target = None; self.attached = self.registered = False
         self.cb = DS4_CB(self._feedback)
         self.lock = threading.Lock()
-        self.large = self.small = 0; self.color = None; self.updates = 0; self.feedbacks = 0
+        self.large = self.small = 0; self.color = None; self.updates = 0; self.send_errors = 0; self.feedbacks = 0
         self.counter = 0
 
     def _check(self, st, what):
@@ -137,8 +137,12 @@ class VirtualDS4:
     def forward(self, report):
         self.counter = (self.counter + 1) & 0xFF
         rep = ds4_report(report, self.counter)
-        self.dll.vigem_target_ds4_update_ex_ptr(self.client, self.target, C.byref(rep))
-        self.updates += 1
+        st = self.dll.vigem_target_ds4_update_ex_ptr(self.client, self.target, C.byref(rep))
+        if st == OK:
+            self.updates += 1
+            return True
+        self.send_errors += 1
+        return False
 
     def close(self):
         if self.registered:
@@ -183,8 +187,12 @@ class VirtualX360(VirtualDS4):
             self.large, self.small = int(large), int(small); self.feedbacks += 1
 
     def forward(self, report):
-        self.dll.vigem_target_x360_update(self.client, self.target, x360_report(report))
-        self.updates += 1
+        st = self.dll.vigem_target_x360_update(self.client, self.target, x360_report(report))
+        if st == OK:
+            self.updates += 1
+            return True
+        self.send_errors += 1
+        return False
 
     def close(self):
         if self.registered:
@@ -380,10 +388,10 @@ class Isolation:
                 self.log('已恢复真手柄的可见性')
 
 
-def repair_pad(log=print):
+def repair_pad(log=print, force_all=False):
     """「修复手柄」: after a crash the real DualSense can stay hidden from every program (HidHide) or a
-    leftover virtual pad can confuse games. Undo all of it. Only touches PS5 controllers; other tools'
-    HidHide entries stay as they are. Returns a short summary."""
+    leftover virtual pad can confuse games. By default only undoes this app's receipt without touching
+    entries created by other software; pass force_all=True to explicitly unhide PS5 pads too."""
     done = []
     iso = Isolation(log)
     rp = iso.path
@@ -392,16 +400,36 @@ def repair_pad(log=print):
             iso.restore_receipt(json.loads(rp.read_text('utf8'))); done.append('已撤销上次的隐藏记录')
         except Exception as exc:
             log('撤销隐藏记录失败：' + str(exc))
-    if iso.cli.exists():                                    # 2) any PS5 controller still hidden (record lost)
+    if iso.cli.exists():                                    # 2) inspect remaining HidHide entries conservatively
         out = iso.hh('--dev-list')
         hidden = [m.group(1) for m in re.finditer(r'--dev-hide "([^"]+)"', out)]
         pads = [d for d in hidden if re.search(r'VID_054C&PID_(0CE6|0DF2)', d, re.I)]     # DualSense / DualSense Edge
-        for d in pads:
-            iso.hh('--dev-unhide', d)
-        if pads:
+        others = [d for d in hidden if d not in pads]
+        if pads and not force_all:
+            msg = f'检测到非本程序登记的 HidHide 隐藏设备（{len(pads)} 个），未擅自修改其他软件配置'
+            log(msg)
+            done.append(msg)
+        elif pads and force_all:
+            for d in pads:
+                iso.hh('--dev-unhide', d)
             done.append(f'取消隐藏 {len(pads)} 个手柄接口')
-        if not [d for d in hidden if d not in pads]:           # 3) cloak off only if nothing else is hidden
-            iso.hh('--cloak-off')
+            if not others:                                  # 3) cloak off only when nothing else uses HidHide
+                state = iso.hh('--inv-state', '--cloak-state', '--app-list')
+                own_exes = {str(pathlib.Path(e).resolve()).casefold()
+                            for e in (sys.executable, getattr(sys, '_base_executable', sys.executable)) if e}
+                reg_apps = [m.group(1) for m in re.finditer(r'--app-reg "([^"]+)"', state)]
+                other_apps = []
+                for a in reg_apps:
+                    try:
+                        if str(pathlib.Path(a).resolve()).casefold() in own_exes:
+                            continue
+                    except (OSError, ValueError):
+                        pass  # 无法确认归属时按第三方保留
+                    other_apps.append(a)
+                if '--inv-on' in state or other_apps:
+                    log('检测到 HidHide 存在其他软件配置或处于反向模式，保留隐藏开关状态')
+                elif '--cloak-on' in state:
+                    iso.hh('--cloak-off')
     from xds import _cleanup_orphan_hosts
     if _cleanup_orphan_hosts(log):
         done.append('关闭了残留的虚拟手柄')

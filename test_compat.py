@@ -1700,7 +1700,7 @@ def test_v2333_speaker_edge_and_manual_gain():
         edge = False
         speaker_safety = SpeakerSafety()
         def buffered_s(self): return 0.030
-        def feed(self, left, right, speaker=None, headset=False, block=False):
+        def feed(self, left, right, speaker=None, headset=False, block=False, source=None):
             fed_grip_peaks.append(float(np.max(np.abs(left))))
             fed_spk_peaks.append(float(np.max(np.abs(speaker))) if speaker is not None else 0.0)
         def close(self): pass
@@ -2187,7 +2187,7 @@ def test_v240_vision_contract():
     import selfcheck
     import ui_scifi as ui
 
-    assert about.VERSION == '2.5.0'
+    assert about.VERSION == '2.6.0'
     defaults = dict(ww_capture_backend='auto', ww_hdr_mode='auto', ww_hdr_ui_nits=0,
                     ww_window_guard=True, ww_menu_guard=True, ww_renodx_auto=True,
                     ww_hdr_drop_recovery=True, ww_concerto_fx=True, ww_boss_fx=True,
@@ -2312,9 +2312,9 @@ def test_v250_i18n_and_mech_contract():
         i18n.set_lang('zh-TW')
         assert i18n.tr('战斗') == '戰鬥'
         assert i18n.tr('进入 Boss 战') == '進入 Boss 戰'
-        # 港台系统语言码识别。
-        for lid, expected in ((0x0404, 'zh-TW'), (0x0C04, 'zh-TW'), (0x1004, 'zh-TW'), (0x1404, 'zh-TW'),
-                              (0x0804, 'zh'), (0x0411, 'ja'), (0x0412, 'ko'), (0x0409, 'en')):
+        # 港台澳繁中与新加坡/大陆简中系统语言码识别。
+        for lid, expected in ((0x0404, 'zh-TW'), (0x0C04, 'zh-TW'), (0x1404, 'zh-TW'),
+                              (0x0804, 'zh'), (0x1004, 'zh'), (0x0411, 'ja'), (0x0412, 'ko'), (0x0409, 'en')):
             with patch.object(ctypes.windll.kernel32, 'GetUserDefaultUILanguage', return_value=lid):
                 assert i18n.system_lang() == expected, (hex(lid), expected)
         # 5 国语言扬声器动态状态无中英混拼。

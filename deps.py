@@ -106,13 +106,36 @@ def hidhide_cli():
     return default
 
 
+def verify_installer_sha256(key, path):
+    """核验安装包 SHA-256 是否与 OFFICIAL 登记值一致，返回 (ok, actual, expected)。"""
+    import hashlib
+    if key not in OFFICIAL:
+        return False, '', ''
+    expected = OFFICIAL[key][1].lower()
+    p = pathlib.Path(path)
+    if not p.is_file():
+        return False, '', expected
+    try:
+        h = hashlib.sha256()
+        with open(p, 'rb') as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+        actual = h.hexdigest().lower()
+    except OSError:
+        return False, '', expected
+    return actual == expected, actual, expected
+
+
 def fetch_official(key, log=print):
     """Download the official installer into %TEMP% and check its SHA-256. Returns the path or None."""
-    import hashlib, os, tempfile, urllib.request
-    url, sha = OFFICIAL[key]
+    import os, tempfile, urllib.request
+    url, _sha = OFFICIAL[key]
     dst = pathlib.Path(tempfile.gettempdir()) / 'PS5Haptics-deps' / url.rsplit('/', 1)[1]
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if not (dst.exists() and hashlib.sha256(dst.read_bytes()).hexdigest() == sha):
+    if not (dst.exists() and verify_installer_sha256(key, dst)[0]):
         log(f'本地没有安装包，正在从官方 GitHub 下载：{dst.name} …')
         try:
             req = urllib.request.Request(url, headers={'User-Agent': 'PS5Haptics-deps'})
@@ -124,7 +147,7 @@ def fetch_official(key, log=print):
                     f.write(b)
         except Exception as exc:
             log(f'下载失败：{exc}。请下载完整版 PS5Haptics 压缩包（带「依赖安装包」文件夹）。'); return None
-        if hashlib.sha256(dst.read_bytes()).hexdigest() != sha:
+        if not verify_installer_sha256(key, dst)[0]:
             os.remove(dst); log('下载的安装包校验不通过，已删除，没有运行。'); return None
     return dst
 
@@ -186,7 +209,15 @@ def install(key, log=print):
             log(f'跳过 {disp}：{reason}')
             return False
     found = sorted(installer_dir().glob(pattern))
-    exe = found[-1] if found else fetch_official(key, log)
+    if found:
+        cand = found[-1]
+        ok_sha, actual, expected = verify_installer_sha256(key, cand)
+        if not ok_sha:
+            log(f'拒绝运行本地安装包 {cand.name}：SHA-256 校验不通过（实际 {actual[:12] or "读取失败"}，预期 {expected[:12]}）。')
+            return False
+        exe = cand
+    else:
+        exe = fetch_official(key, log)
     if exe is None:
         log(f'找不到 {disp} 的安装包（{pattern}），也没能从官方下载。'); return False
     log(f'正在安装 {disp}：{exe.name} …')

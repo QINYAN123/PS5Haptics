@@ -42,10 +42,12 @@ def sanitize(text):
     return text
 
 
-def _try(fn, default=None):
+def _try(fn, default=None, label=None, skipped=None):
     try:
         return fn()
     except Exception as exc:                     # one failing check must not stop the others
+        if skipped is not None:
+            skipped.append(f'{label or "未命名检测"}：{exc}')
         return default if default is not None else f'(检查失败：{exc})'
 
 
@@ -185,14 +187,14 @@ def vision_summary(stats):
 
 
 def collect(cfg=None, stats=None, timeline=None, log_path=None, running=False):
-    cfg = cfg or {}; problems = []
+    cfg = cfg or {}; problems = []; skipped = []
     out = [f'PS5 手柄 · 声音触感 v{about.VERSION} 诊断报告  {time.strftime("%Y-%m-%d %H:%M:%S")}',
            f'系统：{platform.platform()}  {"打包版" if getattr(sys, "frozen", False) else "源码运行"}  运行中：{"是" if running else "否"}', '']
-    _try(lambda: _drivers(out, problems), '')
-    _try(lambda: _hidhide(out, problems, running), '')
-    pad_ok = _try(lambda: _pads(out, problems), False)
-    _try(lambda: _audio(out, problems, pad_ok), '')
-    _try(lambda: _intel(out, problems), '')
+    _try(lambda: _drivers(out, problems), '', label='驱动状态', skipped=skipped)
+    _try(lambda: _hidhide(out, problems, running), '', label='HidHide', skipped=skipped)
+    pad_ok = _try(lambda: _pads(out, problems), False, label='手柄 HID', skipped=skipped)
+    _try(lambda: _audio(out, problems, pad_ok), '', label='音频输出设备', skipped=skipped)
+    _try(lambda: _intel(out, problems), '', label='英特尔 USB 音频', skipped=skipped)
     out.append('')
     out.append('设置：' + '，'.join(f'{k}={cfg[k]}' for k in CFG_KEYS if k in cfg))
     out.extend(vision_summary(stats or {}))
@@ -212,11 +214,19 @@ def collect(cfg=None, stats=None, timeline=None, log_path=None, running=False):
         if errs:
             problems.append('最近的报错：' + errs[-1].split('  ', 1)[-1][:160])
         out.append('最近日志：'); out += ['  ' + ln for ln in lines]
-    _try(lambda: _ww(out, problems), '')
+    _try(lambda: _ww(out, problems), '', label='鸣潮识别记录', skipped=skipped)
     traces = sorted((ROOT / 'traces').glob('native-*.tsv'), key=lambda p: p.stat().st_mtime) if (ROOT / 'traces').exists() else []
     if traces:
         out.append(f'最近的调校录制：traces/{traces[-1].name}（{traces[-1].stat().st_size // 1024} KB），反馈时可以一起附上')
-    head = ['发现的问题：'] + ([f'{i}. {p}' for i, p in enumerate(problems, 1)] or ['没有发现明显问题。']) + ['']
+    if problems:
+        head = ['发现的问题（异常）：'] + [f'{i}. {p}' for i, p in enumerate(problems, 1)]
+    elif skipped:
+        head = ['发现的问题：其余已完成检测未见异常，但存在未能完成的检测项。']
+    else:
+        head = ['发现的问题：', '没有发现明显问题。']
+    if skipped:
+        head += ['', '未能检测：'] + [f'- {s}' for s in skipped]
+    head.append('')
     return problems, sanitize('\n'.join(head + out) + '\n')
 
 

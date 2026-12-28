@@ -9,6 +9,7 @@ from ww_scene import FrameContext
 
 _WGC_BACKOFF = (2.0, 5.0, 15.0)
 _WGC_MAX_FAILS = 5
+_WGC_SLOW_RETRY = 30.0
 _PERMANENT_WGC_HRESULTS = ('0x80040154', '0x80004001', '0x80004002')
 
 
@@ -16,7 +17,7 @@ def _is_permanent_wgc_error(exc):
     """区分永久不支持（缺 WinRT/接口）与瞬时错误（超时/resize/掉设备）。"""
     if isinstance(exc, (NotImplementedError, ImportError, ModuleNotFoundError)):
         return True
-    msg = str(exc)
+    msg = str(exc).lower()
     return any(code in msg for code in _PERMANENT_WGC_HRESULTS)
 
 
@@ -42,6 +43,7 @@ def _camera(monitor):
 class DXGI:
     def __init__(self, window, camera=None):
         self.cam = camera if camera is not None else _camera(window.monitor_rect)
+        self.mon_w, self.mon_h = window.monitor_rect.width, window.monitor_rect.height
         self.dx = window.client_rect.left - window.monitor_rect.left
         self.dy = window.client_rect.top - window.monitor_rect.top
         self.last = None
@@ -61,6 +63,8 @@ class DXGI:
     def grab(self, boxes, nits, gamma):
         cam = self.cam
         regions = {k: b.offset(self.dx, self.dy) for k, b in boxes.items() if b.width > 0 and b.height > 0}
+        regions = {k: r for k, r in regions.items() if 0 <= r.left < r.right <= self.mon_w
+                   and 0 <= r.top < r.bottom <= self.mon_h}
         if not regions:
             return None
         if len(regions) == 1:
@@ -237,11 +241,9 @@ class Capture:
                         self.failed = True
                     else:
                         self._wgc_fails += 1
-                        if self._wgc_fails >= _WGC_MAX_FAILS:
-                            self.failed = True
-                        else:
-                            delay = _WGC_BACKOFF[min(self._wgc_fails - 1, len(_WGC_BACKOFF) - 1)]
-                            self._wgc_retry_at = now + delay
+                        delay = (_WGC_SLOW_RETRY if self._wgc_fails >= _WGC_MAX_FAILS else
+                                 _WGC_BACKOFF[min(self._wgc_fails - 1, len(_WGC_BACKOFF) - 1)])
+                        self._wgc_retry_at = now + delay
                     self.degraded_reason = reason
                 else:
                     self.retry = now + .5

@@ -11,6 +11,15 @@ LANG = 'zh'
 
 # zh, en, ja, ko
 V240_TEXT = [
+    ('鸣潮 4.0 隧铠 · 定向扬声器 · 全仓稳健版', 'Wuthering Waves 4.0 Mech · Targeted Speaker · Hardened Edition', '鳴潮 4.0 機甲・指向性スピーカー・安定強化版', '명조 4.0 기갑 · 지향성 스피커 · 안정화 강화판'),
+    ('鸣潮 4.0 隧铠增强适配，自动识别地面/超频/飞行态且绝不与摩托撞车', 'Wuthering Waves 4.0 mech detection automatically tracks ground/overclock/flight modes without conflicting with bike controls.', '鳴潮 4.0 機甲強化対応。地上・オーバークロック・飛行状態を自動判別し、バイク操作と競合しません。', '명조 4.0 기갑 강화 지원. 지상·오버클럭·비행 모드를 자동 감지하며 바이크 조작과 충돌하지 않습니다.'),
+    ('定向手柄扬声器引擎：原生优先、提示音与施法台词窗，平时彻底静音', 'Targeted controller speaker engine prioritizes native audio, skill chimes, and cast voice windows while staying silent at rest.', '指向性コントローラースピーカー：純正音優先・通知音・発動後ボイス窓口に対応し、通常時は完全無音。', '지향성 컨트롤러 스피커 엔진: 기본 오디오 우선, 스킬 알림음 및 시전 대사 창 지원, 평상시 완전 무음.'),
+    ('修复视觉/OCR 掉帧闪断与菜单误关，严格校验《鸣潮》进程防其他 UE 游戏误触', 'Fixed vision/OCR frame-drop flicker and false menu closures; strictly verifies Wuthering Waves process identity against other UE games.', '視覚/OCR のフレーム落ちやメニュー誤判定を修正し、鳴潮プロセスを厳密に確認して他 UE ゲームの誤作動を防止。', '비전/OCR 프레임 누락 깜박임 및 메뉴 오작동 수정, 명조 프로세스를 엄격히 검증해 다른 UE 게임 오인식 방지.'),
+    ('纯原生模式尊重游戏显式释放指令，R2/L2 单行程门控防抖指二次触发', 'Native-only mode honors explicit game trigger-off commands, and single-pull L2/R2 gating prevents accidental double triggers.', '純正のみモードでゲームからの明示的な解除を尊重し、R2/L2 の単一ストローク制御で二重誤入力を防止。', '기본 전용 모드에서 게임의 명시적 해제 명령을 존중하며 R2/L2 단일 스트로크 게이팅으로 이중 입력 방지.'),
+    ('新增安全可回滚在线更新、逐键容错校验与原子配置备份（.bak）恢复', 'Added rollback-safe online updates, per-key config validation, and atomic config saving with .bak recovery.', 'ロールバック対応オンライン更新、項目別の設定検証、.bak 自動バックアップと原子的保存を追加。', '롤백 안전 온라인 업데이트, 항목별 설정 검증 및 .bak 자동 백업·원자적 설정 저장 추가.'),
+    ('升级扬声器分路安全限幅统计与手柄退出释放确认，杜绝假释放与爆音', 'Added per-source speaker limiter stats and confirmed trigger release on exit to eliminate false releases and clipping.', 'スピーカー系統別の安全リミッター統計と終了時のトリガー解除確認を追加し、未解除や音割れを防止。', '스피커 소스별 안전 리미터 통계와 종료 시 트리거 해제 확인을 추가해 미해제와 찢어짐 방지.'),
+    ('已确认释放扳机并关闭手柄。', 'Confirmed triggers released and closed controller.', 'トリガー解除を確認しコントローラーを終了しました。', '트리거 해제를 확인하고 컨트롤러를 종료했습니다.'),
+    ('未能确认释放扳机（写回失败），已关闭手柄连接。', 'Could not confirm trigger release (write failed); closed controller connection.', 'トリガー解除を確認できませんでしたが、コントローラー接続を終了しました。', '트리거 해제를 확인하지 못했으나 컨트롤러 연결을 종료했습니다.'),
     ('鸣潮 4.0 隧铠与定向扬声器版', 'Wuthering Waves 4.0 Mech & Targeted Speaker', '鳴潮 4.0 機甲・指向性スピーカー版', '명조 4.0 기갑 및 지향성 스피커판'),
     ('新增鸣潮 4.0 隧铠（先锋者）识别、三态扳机与握把灯条反馈', 'Added Wuthering Waves 4.0 mech detection with tri-state triggers, grip and light bar feedback.', '鳴潮 4.0 機甲（先鋒者）の認識と三態トリガー・グリップ・ライトバーに対応', '명조 4.0 기갑(선구자) 인식 및 3상태 트리거·그립·라이트 바 피드백 추가'),
     ('新增手柄定向扬声器：平时静音，支持技能提示音与释放台词窗口', 'Targeted controller speaker stays silent at rest, playing skill chimes and cast voice lines.', 'コントローラーのスピーカーは通常無音。スキル通知音と発動後ボイスに対応', '컨트롤러 스피커는 평상시 무음이며 스킬 알림음과 시전 대사 창을 지원'),
@@ -919,7 +928,7 @@ _CJK = re.compile(r'[一-鿿]')
 
 def set_lang(lang):
     global LANG, _exact, _templates, _gloss
-    if lang in ('zh_TW', 'zh-Hant', 'zh-tw'):
+    if isinstance(lang, str) and lang.replace('_', '-').casefold() in ('zh-tw', 'zh-hant', 'zh-hk', 'zh-mo'):
         lang = 'zh-TW'
     LANG = lang if lang in _IDX or lang == 'zh' else 'zh'
     _exact = {}
@@ -973,7 +982,7 @@ def system_lang():
     try:
         import ctypes
         lid = ctypes.windll.kernel32.GetUserDefaultUILanguage()
-        if lid in (0x0404, 0x0C04, 0x1004, 0x1404):
+        if lid in (0x0404, 0x0C04, 0x1404):
             return 'zh-TW'
         return {0x04: 'zh', 0x11: 'ja', 0x12: 'ko'}.get(lid & 0x3FF, 'en')
     except Exception:

@@ -648,16 +648,18 @@ def _send_target_event(target, pressed):
         _lbl, down_f, up_f, mdata = MOUSE_TARGETS[target]
         flags = down_f if pressed else up_f
         inp = _INPUT(0, _INPUT_U(mi=_MOUSEINPUT(0, 0, mdata, flags, 0, 0)))
-        u32.SendInput(1, C.byref(inp), C.sizeof(_INPUT))
-        return
+        sent = int(u32.SendInput(1, C.byref(inp), C.sizeof(_INPUT)))
+        return sent == 1
     if isinstance(target, str) and target.startswith('key:'):
         vk = KEY_VKS.get(target[4:])
         if not vk:
-            return
+            return False
         flags = (0x0001 if vk in _EXTENDED_VKS else 0) | (0x0000 if pressed else 0x0002)
         scan = int(u32.MapVirtualKeyW(vk, 0))
         inp = _INPUT(1, _INPUT_U(ki=_KEYBDINPUT(vk, scan, flags, 0, 0)))
-        u32.SendInput(1, C.byref(inp), C.sizeof(_INPUT))
+        sent = int(u32.SendInput(1, C.byref(inp), C.sizeof(_INPUT)))
+        return sent == 1
+    return False
 
 
 class KeyOutput:
@@ -667,6 +669,7 @@ class KeyOutput:
         self._sender = sender or _send_target_event
         self._lock = threading.Lock()
         self._held = set()
+        self.send_errors = 0
         self._q = queue.Queue()
         self._closed = False
         self._worker = threading.Thread(target=self._run, daemon=True)
@@ -678,10 +681,20 @@ class KeyOutput:
             if item is None:
                 return
             for target, pressed in item:
+                ok = False
                 try:
-                    self._sender(target, pressed)
+                    res = self._sender(target, pressed)
+                    ok = True if res is None else bool(res)
                 except Exception:
-                    pass
+                    ok = False
+                if not ok:
+                    with self._lock:
+                        self.send_errors += 1
+                        if pressed:
+                            self._held.discard(target)
+                        else:
+                            # 释放失败时保留在 _held，避免误报按键已释放
+                            self._held.add(target)
 
     def sync(self, active_targets):
         desired = set(active_targets)

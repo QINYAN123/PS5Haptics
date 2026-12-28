@@ -146,19 +146,28 @@ class TestCapture(TestCase):
         self.assertEqual(c._wgc_fails, 0)
         c.close()
 
-        # 连续瞬时失败达到上限（5 次）后暂停 WGC，直至窗口 binding 变化。
-        fail_wgc = Mock(side_effect=OSError('WGC client bounds changed'))
+        # 连续瞬时失败达到上限（5 次）后进入 30 秒低频自愈：30 秒内不重试，满 30 秒后重新探测并恢复。
+        wgc2_calls = []
+
+        def wgc2_make(w, fp):
+            wgc2_calls.append(len(wgc2_calls))
+            if len(wgc2_calls) <= 5:
+                raise OSError('WGC client bounds changed')
+            return WGC(w, fp, Source([1, 2, 3, 4], fp))
+
         dx2 = Mock(side_effect=lambda w: WGC(w, source=Source([1, 2, 3, 4, 5, 6, 7, 8])))
-        c2 = Capture({'ww_capture_backend': 'wgc', 'ww_hdr_mode': 'off'}, fail_wgc, dx2)
+        c2 = Capture({'ww_capture_backend': 'wgc', 'ww_hdr_mode': 'off'}, wgc2_make, dx2)
         for t in (0.0, 2.0, 7.0, 22.0, 37.0):
             self.assertEqual(c2.grab(WINDOW, BOXES, t).backend, 'dxgi')
-        self.assertTrue(c2.failed)
-        self.assertEqual(fail_wgc.call_count, 5)
-        self.assertEqual(c2.grab(WINDOW, BOXES, 100.0).backend, 'dxgi')
-        self.assertEqual(fail_wgc.call_count, 5)
-        # 窗口变化后重新允许探测 WGC。
-        c2.grab(replace(WINDOW, generation=4), BOXES, 101.0)
-        self.assertEqual(fail_wgc.call_count, 6)
+        self.assertFalse(c2.failed)
+        self.assertEqual(len(wgc2_calls), 5)
+        self.assertEqual(c2.grab(WINDOW, BOXES, 66.5).backend, 'dxgi')
+        self.assertEqual(len(wgc2_calls), 5)
+        # 满 30 秒后重新探测 WGC 并自动恢复。
+        self.assertEqual(c2.grab(WINDOW, BOXES, 67.1).backend, 'wgc')
+        self.assertEqual(len(wgc2_calls), 6)
+        self.assertEqual(c2._wgc_fails, 0)
+        self.assertEqual(c2.degraded_reason, '')
         c2.close()
 
         # 永久不支持错误直接标记永久降级。

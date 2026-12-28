@@ -305,7 +305,7 @@ class WWVision:
         self._mech_events = collections.deque(maxlen=32)
         self.cfg = dict(cfg or {})
         self.hwnd = hwnd
-        self.tracker = tracker or (WindowTracker() if camera is None else None)
+        self.tracker = tracker or (WindowTracker(strict_identity=True) if camera is None else None)
         self.capture = capture or Capture(self.cfg)
         self.window = None
         self.scene = Scene.INACTIVE
@@ -651,7 +651,8 @@ class WWVision:
         if self.dpad is not None and hat != cur_input_hat and (hat == 6 or cur_input_hat == 6):
             self.notify_hat(hat, now)
         if frame is not None and not frame[::8, ::8, :3].any():
-            self._inactive()
+            self._expire_mech(now)
+            self._inactive(preserve_mech=True)
             self.prev_in.update(L=l2, R=r2)
             self.frames += 1
             return
@@ -1056,7 +1057,12 @@ class WWVision:
         self.boss, self.enemy = Presence(), Presence()
         self.freeze.reset()
 
-    def _inactive(self):
+    def _expire_mech(self, now):
+        if self.mech is not None:
+            self.mech.expire_if_lost(now)
+            self._mech_events.extend(self.mech.poll_events())
+
+    def _inactive(self, *, preserve_mech=False):
         self._ult_frozen = False
         self.scene = Scene.INACTIVE
         self.visual_menu = self.after_bike = False
@@ -1067,9 +1073,10 @@ class WWVision:
         self._last_badge_miss_at = -9.0
         self._menu_badge_suppressed = False
         self._last_mech_mode = 'other'
-        self._mech_events.clear()
-        if self.mech is not None:
-            self.mech.reset()
+        if not preserve_mech:
+            self._mech_events.clear()
+            if self.mech is not None:
+                self.mech.reset()
         self.provisional_until = self.liberation_provisional_until = self.burst_until = -9.
         self.settle_until = self.liberation_settle_until = -9.
         self.scanned_switch = self.switch_request
@@ -1152,6 +1159,8 @@ class WWVision:
     def _detect(self, ctx):
         if (self.scene != Scene.EXPLORE or self.left_since is not None or self.after_bike
                 or ctx.timestamp < self.settle_until):
+            if self.cfg.get('ww_concerto_fx'):
+                self.concerto.update(ctx.frame_id, 0, visible=False)
             return
         tiles, now, fid = ctx.regions, ctx.timestamp, ctx.frame_id
         if 'boss' in tiles and self.cfg.get('ww_combat_detection'):
@@ -1170,10 +1179,12 @@ class WWVision:
             except Exception as exc:
                 self.degraded = 'combat ' + type(exc).__name__
                 self.boss, self.enemy = Presence(), Presence()
-        if 'concerto' in tiles and self.cfg.get('ww_concerto_fx'):
+        if self.cfg.get('ww_concerto_fx'):
             try:
-                score = ctx.feature('ring', lambda: ring_score(tiles['concerto']))
-                if self.concerto.update(fid, score):
+                tile = tiles.get('concerto')
+                visible = tile is not None and tile.size > 0 and tile[..., :3].max() >= 24
+                score = ctx.feature('ring', lambda: ring_score(tile)) if visible else 0
+                if self.concerto.update(fid, score, visible=visible):
                     self.events.append(('ww', 'concerto_ready', 'ready'))
             except Exception as exc:
                 self.degraded = 'concerto ' + type(exc).__name__
@@ -1209,9 +1220,10 @@ class WWVision:
         ctx = self.capture.grab(w, boxes, now, wgc_hud=self.wgc_hud)
         if self.stop_ev.is_set():
             return
+        self._expire_mech(now)
         if ctx is None:
             if self.last_frame is None or now - self.last_frame >= SKILL_HUD_TTL:
-                self._inactive()
+                self._inactive(preserve_mech=True)
             return
         if ctx.generation != w.generation or self.tracker.poll() != w:
             self._inactive()
@@ -1300,6 +1312,8 @@ class WWVision:
                             break
                         if fr is not None:
                             self.step(fr, t0, getattr(self.cam, 'frame_id', None))
+                        else:
+                            self._expire_mech(t0)
                 except Exception as exc:
                     self.degraded = type(exc).__name__
                     self.error = exc.with_traceback(None)
@@ -1467,23 +1481,20 @@ class WWVision:
 
     def poll(self):
         out = []
-        if self.mech is not None:
-            for ev in self.mech.poll_events():
-                self._mech_events.append(ev)
-        while self._mech_events:
-            out.append(self._mech_events.popleft())
-        while True:
-            try:
-                out.append(self.events.popleft())
-            except IndexError:
-                return out
+        for queue in (self._mech_events, self.events):
+            while True:
+                try:
+                    out.append(queue.popleft())
+                except IndexError:
+                    break
+        return out
 
     def mech_state(self, now=None):
         """返回当前隧铠模态：'other' | 'ground' | 'overclock' | 'flight'。"""
         now = time.monotonic() if now is None else now
         if self.stop_ev.is_set() or self._menu_open(now) or self.blank_frame or self.mech is None:
             return 'other'
-        mode, _ = self.mech.current(now)
+        mode, _ = self.mech.snapshot(now)
         return mode
 
     def bike_state(self):

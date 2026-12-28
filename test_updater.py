@@ -25,9 +25,11 @@ class UpdateTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.dst = self.root / 'download.zip'
+        self.new_exe = b'MZ' + b'N' * 4094
+        self.old_exe = b'MZ' + b'O' * 4094
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, 'w') as z:
-            z.writestr("app/PS5Haptics.exe", b'new binary')
+            z.writestr("app/PS5Haptics.exe", self.new_exe)
             z.writestr("app/_internal/example.dll", b'new library')
             z.writestr("app/config.json", b'package default')
         self.data = buf.getvalue()
@@ -77,8 +79,10 @@ class UpdateTests(unittest.TestCase):
         target = self.root / "test app's folder"
         target.mkdir()
         (target / 'config.json').write_bytes(b'my settings')
+        (target / '_internal').mkdir()
+        (target / '_internal' / 'old.dll').write_bytes(b'old library')
         exe = target / 'PS5Haptics.exe'
-        exe.write_bytes(b'old')
+        exe.write_bytes(self.old_exe)
         for still_running in (True, False):
             self.dst.write_bytes(self.data)
             # Use the current Python process for the timeout case. Stub the wait
@@ -90,11 +94,14 @@ class UpdateTests(unittest.TestCase):
             runner = self.root / 'run.ps1'
             runner.write_text(
                 'function Wait-Process { process {} }\n'
-                'function Start-Process { param($FilePath,$WorkingDirectory) }\n'
+                'function Start-Process { param($FilePath,$WorkingDirectory,[switch]$PassThru,$ErrorAction) '
+                '$p = New-Object PSObject -Property @{ ExitCode = 0 }; '
+                '$p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) return $false }; '
+                'if ($PassThru) { return $p } }\n'
                 + "& '" + str(script).replace("'", "''") + "'\n", 'utf-8-sig')
             subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(runner)],
-                           capture_output=True, check=True, timeout=15)
-            self.assertEqual(exe.read_bytes(), b'old' if still_running else b'new binary')
+                           capture_output=True, check=False, timeout=15)
+            self.assertEqual(exe.read_bytes(), self.old_exe if still_running else self.new_exe)
             self.assertEqual((target / 'config.json').read_bytes(), b'my settings')
             self.assertEqual((target / '_internal/example.dll').exists(), not still_running)
             self.assertFalse(script.parent.exists())

@@ -64,11 +64,7 @@ def intel_offload_devices():
     return res
 
 
-def guard_offload(app_pid):
-    """Run elevated: disable the offload devices, wait until the app exits, enable them again."""
-    devs = [d for d in intel_offload_devices() if d[2].upper() == 'OK']
-    for iid, _n, _s in devs:
-        subprocess.run(['pnputil', '/disable-device', iid], creationflags=NOWIN)
+def _wait_process(app_pid):
     import ctypes
     k = ctypes.windll.kernel32
     h = k.OpenProcess(0x00100000, False, int(app_pid))           # SYNCHRONIZE
@@ -76,8 +72,42 @@ def guard_offload(app_pid):
         k.WaitForSingleObject(h, 0xFFFFFFFF); k.CloseHandle(h)
     else:
         time.sleep(1)
+
+
+def guard_offload_devices(app_pid, *, get_devices=None, run_cmd=None, wait_fn=None):
+    """禁用英特尔 USB 音频卸载设备，等待目标进程退出后仅恢复实际禁用成功的设备。"""
+    get_devices = get_devices or intel_offload_devices
+    run_cmd = run_cmd or (lambda cmd: subprocess.run(cmd, creationflags=NOWIN, capture_output=True))
+    wait_fn = wait_fn or _wait_process
+    devs = [d for d in get_devices() if d[2].upper() == 'OK']
+    disabled = []
+    disable_failed = []
+    enable_failed = []
     for iid, _n, _s in devs:
-        subprocess.run(['pnputil', '/enable-device', iid], creationflags=NOWIN)
+        try:
+            r = run_cmd(['pnputil', '/disable-device', iid])
+            rc = getattr(r, 'returncode', 1)
+        except OSError:
+            rc = -1
+        if rc == 0:
+            disabled.append(iid)
+        else:
+            disable_failed.append((iid, rc))
+    wait_fn(app_pid)
+    for iid in disabled:
+        try:
+            r = run_cmd(['pnputil', '/enable-device', iid])
+            rc = getattr(r, 'returncode', 1)
+        except OSError:
+            rc = -1
+        if rc != 0:
+            enable_failed.append((iid, rc))
+    return {'disabled': disabled, 'disable_failed': disable_failed, 'enable_failed': enable_failed}
+
+
+def guard_offload(app_pid):
+    """Run elevated: disable the offload devices, wait until the app exits, enable them again."""
+    return guard_offload_devices(app_pid)
 
 
 def start_guard(app_pid):

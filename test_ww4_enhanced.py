@@ -340,7 +340,7 @@ class ConfigAndUI(unittest.TestCase):
         self.assertEqual(updater.summarize_notes('# 标题\n***'), '')
 
     def test_release_and_languages(self):
-        self.assertEqual(about.VERSION, '2.5.0')
+        self.assertEqual(about.VERSION, '2.6.0')
         self.assertTrue(about.RELEASE_HIGHLIGHTS)
         keys = {row[0] for row in i18n.V240_TEXT}
         self.assertTrue({about.RELEASE_TITLE, *about.RELEASE_HIGHLIGHTS} <= keys)

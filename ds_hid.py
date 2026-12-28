@@ -220,6 +220,7 @@ class DualSenseHID:
         self._first_report = None
         self.l2 = 0; self.r2 = 0
         self.last = (None, None); self.last_write = 0.0
+        self.last_release_confirmed = None
         self.reopen_count = 0
         self.lock = threading.Lock()
         self.recovering = threading.Event()
@@ -418,9 +419,16 @@ class DualSenseHID:
         self.reader_stop.set()
         if self.reader is not None:
             self.reader.join(0.5)
-        self.release()
+        released = False
+        try:
+            released = bool(self.release())
+        except Exception:
+            released = False
+        self.last_release_confirmed = released
         try:
             self.dev.close()
         except Exception:
             pass
+        self.last = (None, None)
+        return released
 

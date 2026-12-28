@@ -69,10 +69,13 @@ class Concerto:
         self.last = -1
         self.up = self.down = 0
 
-    def update(self, frame_id, score):
+    def update(self, frame_id, score, *, visible=True):
         if frame_id <= self.last:
             return False
         self.last = frame_id
+        if not visible:
+            self.up = self.down = 0
+            return False
         self.up = self.up + 1 if score >= 69 else 0
         self.down = self.down + 1 if score < 58 else 0
         if self.down >= 3:

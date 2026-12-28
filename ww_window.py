@@ -3,7 +3,7 @@ from collections.abc import Callable, Iterable
 import ctypes as C
 from ctypes import wintypes as W
 from dataclasses import dataclass, replace
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 
 from ww_geometry import Rect
 
@@ -58,6 +58,39 @@ def is_game_window(w: WindowInfo) -> bool:
             and w.class_name == "UnrealWindow" and PureWindowsPath(w.exe_path).name.lower() == GAME_EXE
             and w.client_rect.width > 0 and w.client_rect.height > 0 and w.dpi > 0
             and w.monitor_rect.width > 0 and w.monitor_rect.height > 0)
+
+
+def _absolute_exe(path):
+    exe = PureWindowsPath(path)
+    if not exe.is_absolute() or '..' in exe.parts or exe.name.casefold() != GAME_EXE:
+        return None
+    return exe
+
+
+def is_wuthering_waves_path(exe_path: str) -> bool:
+    """核验完整安装路径，不以通用 UE 文件名或共享的 Paks 目录单独判定。"""
+    exe = _absolute_exe(exe_path)
+    if exe is None:
+        return False
+    parts = tuple(p.casefold() for p in exe.parts[:-1])
+    if any(p in {'wuthering waves', 'wuthering waves game', 'wutheringwaves',
+                 '鸣潮', '鸣潮游戏', 'mingchao', 'krgame'} for p in parts):
+        return True
+    if parts[-3:] != ('client', 'binaries', 'win64'):
+        return False
+    root = Path(exe.parents[3])
+    return (any(p in {'kuro', 'kuro games', 'kurogame'} for p in parts)
+            or (root / 'krsdk').is_dir() or (root / 'Wuthering Waves').is_dir())
+
+
+def is_confirmed_ww_window(w: WindowInfo, extra_roots=()) -> bool:
+    if not is_game_window(w):
+        return False
+    exe = _absolute_exe(w.exe_path)
+    if exe is None:
+        return False
+    return (any(PureWindowsPath(root) in exe.parents for root in extra_roots)
+            or is_wuthering_waves_path(w.exe_path))
 
 
 class _MonitorInfo(C.Structure):
@@ -151,7 +184,9 @@ class WindowTracker:
     """优先绑定前台游戏，其次沿用有效绑定。多个后台实例没有依据时不猜测。"""
 
     def __init__(self, enumerate_fn: Callable[[], Iterable[WindowInfo]] = enumerate_windows,
-                 pid: int | None = None) -> None:
+                 pid: int | None = None, *, strict_identity: bool = False, extra_roots=()) -> None:
+        self._strict_identity = strict_identity
+        self._extra_roots = tuple(extra_roots)
         self._enumerate = enumerate_fn
         self._pid = pid
         self.snapshot = WindowSnapshot()
@@ -160,7 +195,8 @@ class WindowTracker:
         """每次可观察状态改变仅递增一次代数，失效时不携带旧 HWND。"""
         old = self.snapshot
         try:
-            candidates = [w for w in self._enumerate() if is_game_window(w)
+            candidates = [w for w in self._enumerate() if (is_confirmed_ww_window(w, self._extra_roots)
+                               if self._strict_identity else is_game_window(w))
                           and (self._pid is None or w.pid == self._pid)]
         except OSError:
             candidates = []

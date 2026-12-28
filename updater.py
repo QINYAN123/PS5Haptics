@@ -23,7 +23,7 @@ import zipfile
 import about
 
 UA = 'PS5Haptics-updater'
-KEEP = ['config.json', 'event_fx.json', 'game_caps.json', 'isolation-restore.json', 'traces', 'covers']   # never overwritten
+KEEP = ['config.json', 'event_fx.json', 'game_caps.json', 'isolation-restore.json', 'traces', 'covers', 'mods', 'diagnostics']   # never overwritten
 
 
 def _note_lines(notes):
@@ -182,49 +182,167 @@ def prepare(zip_path, target=None, pid=None):
 
 
 def _prepare_stage(stage, zip_path, target, pid):
+    payload = stage / 'payload'
     with zipfile.ZipFile(zip_path) as z:
         for m in z.namelist():                         # no paths escaping the stage folder
-            p = (stage / m).resolve()
-            if not p.is_relative_to(stage):
+            p = (payload / m).resolve()
+            if not p.is_relative_to(payload):
                 raise RuntimeError('更新包里有非法路径')
-        z.extractall(stage)
-    exe = next(iter(sorted(stage.rglob('PS5Haptics.exe'), key=lambda p: len(p.parts))), None)
+        z.extractall(payload)
+    exe = next(iter(sorted(payload.rglob('PS5Haptics.exe'), key=lambda p: len(p.parts))), None)
     if exe is None:
         raise RuntimeError('更新包里没有 PS5Haptics.exe')
     new = exe.parent
-    if not (new / '_internal').is_dir():
+    internal = new / '_internal'
+    if not internal.is_dir():
         raise RuntimeError('更新包不完整（缺少 _internal）')
+    if exe.stat().st_size <= 0 or not any(p.is_file() for p in internal.rglob('*')):
+        raise RuntimeError('更新包不完整（核心程序文件为空）')
+    keep_lower = {k.lower() for k in KEEP}
+    manifest_entries = []
+    for p in sorted(new.rglob('*')):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(new)
+        if rel.parts and rel.parts[0].lower() in keep_lower:
+            continue
+        manifest_entries.append(rel.as_posix())
+    if not manifest_entries:
+        raise RuntimeError('更新包程序文件清单为空')
+    manifest = stage / 'update-manifest.txt'
+    manifest.write_text('\n'.join(manifest_entries) + '\n', 'utf-8')
     log = target / 'traces' / 'update-log.txt'
     q = lambda x: "'" + str(x).replace("'", "''") + "'"           # PowerShell single-quoted literal
     xd = ','.join(q(k) for k in KEEP if '.' not in k)
     xf = ','.join(q(k) for k in KEEP if '.' in k)
     script = stage / 'apply-update.ps1'
-    body = f"""$ErrorActionPreference = 'Continue'
+    body = f"""$ErrorActionPreference = 'Stop'
 $log = {q(log)}
-New-Item -ItemType Directory -Force -Path (Split-Path $log) | Out-Null
-function L($m) {{ Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $m) -Encoding UTF8 }}
-L '开始更新到新版本'
-$app = Get-Process -Id {pid} -ErrorAction SilentlyContinue
-if ($app) {{ $app | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue }}
-if ($app -and -not $app.HasExited) {{
-    L '原程序仍在运行，已取消复制。请退出程序后重新更新。'
-}} else {{
-    $xd = @({xd}); $xf = @({xf})
-    $rc = @({q(new)}, {q(target)}, '/E', '/R:5', '/W:1', '/NP', '/NJH', '/NJS', '/XD') + $xd + @('/XF') + $xf
+$new = {q(new)}
+$target = {q(target)}
+$manifest = {q(manifest)}
+$stage = {q(stage)}
+$zip = {q(zip_path)}
+$releases = {q(about.RELEASES_URL)}
+$appPid = {int(pid)}
+$xd = @({xd}); $xf = @({xf})
+""" + r"""
+$targetFull = [IO.Path]::GetFullPath($target).TrimEnd('\') + '\'
+$backupPrefix = [IO.Path]::GetFileName($target) + '_update_backup'
+$backup = Join-Path ([IO.Path]::GetDirectoryName($target)) ($backupPrefix + '_' + (Get-Date -Format 'yyyyMMdd_HHmmssfff') + '_' + [guid]::NewGuid().ToString('N'))
+$oldManifestPath = Join-Path $target 'update-manifest.txt'
+$keepSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($k in ($xd + $xf)) { [void]$keepSet.Add($k) }
+function L($m) { try { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $m) -Encoding UTF8 -ErrorAction SilentlyContinue } catch {} }
+function Safe-Child($dir,$rel) {
+    $rel = $rel.Replace('/','\')
+    if ([IO.Path]::IsPathRooted($rel) -or $rel -match '[:\x00-\x1f]' -or $rel.Split('\') -match '^(\.|\.\.|)$') { throw "非法相对路径：$rel" }
+    $prefix = [IO.Path]::GetFullPath($dir).TrimEnd('\') + '\'
+    $cand = [IO.Path]::GetFullPath([IO.Path]::Combine($dir,$rel))
+    if (-not $cand.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { throw "路径越界：$rel" }
+    $part = $dir
+    foreach ($seg in $rel.Split('\')) {
+        $part = [IO.Path]::Combine($part,$seg)
+        if ([IO.File]::Exists($part) -or [IO.Directory]::Exists($part)) {
+            if ([IO.File]::GetAttributes($part) -band [IO.FileAttributes]::ReparsePoint) { throw "拒绝重解析点：$part" }
+        }
+    }
+    return $cand
+}
+function Test-AppTree($dir,$refDir=$null,$manifestList=@()) {
+    $exe = Safe-Child $dir 'PS5Haptics.exe'
+    $internal = Safe-Child $dir '_internal'
+    if (-not [IO.File]::Exists($exe) -or ([IO.FileInfo]$exe).Length -lt 4096 -or -not [IO.Directory]::Exists($internal)) { return $false }
+    if (-not (Get-ChildItem -LiteralPath $internal -Force -File -Recurse | Select-Object -First 1)) { return $false }
+    if ($refDir -and ([IO.FileInfo]$exe).Length -ne ([IO.FileInfo](Safe-Child $refDir 'PS5Haptics.exe')).Length) { return $false }
+    foreach ($rel in $manifestList) {
+        $p = Safe-Child $dir $rel
+        if (-not [IO.File]::Exists($p)) { return $false }
+        if ($refDir -and ([IO.FileInfo]$p).Length -ne ([IO.FileInfo](Safe-Child $refDir $rel)).Length) { return $false }
+    }
+    return $true
+}
+function Copy-Tree($source,$dest) {
+    $rc = @($source,$dest,'/E','/XJ','/IS','/IT','/R:2','/W:1','/NP','/NJH','/NJS','/XD') + $xd + @('/XF') + $xf
     & robocopy.exe @rc | Out-Null
     $code = $LASTEXITCODE
-    if ($code -ge 8) {{
-        L ('复制失败（robocopy ' + $code + '），请到 {about.RELEASES_URL} 手动下载')
-        Start-Process {q(about.RELEASES_URL)}
-    }} else {{
-        L ('更新完成（robocopy ' + $code + '），重新启动')
-        Start-Process -FilePath {q(target / 'PS5Haptics.exe')} -WorkingDirectory {q(target)}
-    }}
-}}
-Set-Location $env:TEMP
-Start-Sleep -Seconds 1
-Remove-Item -LiteralPath {q(stage)} -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath {q(zip_path)} -Force -ErrorAction SilentlyContinue
+    if ($code -ge 8) { throw "robocopy $code : $source -> $dest" }
+}
+$changed = $false
+$status = 1
+try {
+    try { [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($log)) } catch {}
+    L '开始更新到新版本'
+    $app = Get-Process -Id $appPid -ErrorAction SilentlyContinue
+    if ($app) { $app | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue }
+    if ($app -and -not $app.HasExited) { throw '原程序仍在运行，已取消复制' }
+    $hadManifest = [IO.File]::Exists($oldManifestPath)
+    $oldList = @()
+    if ($hadManifest) { $oldList = @(Get-Content -LiteralPath $oldManifestPath -Encoding UTF8 | Where-Object { $_ }) }
+    $oldFiles = @($oldList | Where-Object { -not $keepSet.Contains($_.Replace('/','\').Split('\')[0]) })
+    if (-not (Test-AppTree $target $null $oldFiles)) { throw '现役目录不完整，已中止；历史备份原样保留' }
+    $newList = @(Get-Content -LiteralPath $manifest -Encoding UTF8 | Where-Object { $_ })
+    if (-not $newList.Count -or -not (Test-AppTree $new $null $newList)) { throw '新包校验失败' }
+    $newSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $createdDirs = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($rel in $newList) {
+        $winRel = $rel.Replace('/','\')
+        if ($keepSet.Contains($winRel.Split('\')[0])) { throw "更新清单包含保留项目：$rel" }
+        [void](Safe-Child $target $rel)
+        [void]$newSet.Add($winRel)
+    }
+    foreach ($d in (Get-ChildItem -LiteralPath $new -Directory -Force -Recurse)) {
+        $rel = $d.FullName.Substring($new.Length + 1)
+        if ($keepSet.Contains($rel.Split('\')[0])) { continue }
+        $dst = Safe-Child $target $rel
+        if (-not [IO.Directory]::Exists($dst)) { [void]$createdDirs.Add($rel) }
+    }
+    New-Item -Path $backup -ItemType Directory -ErrorAction Stop | Out-Null
+    Copy-Tree $target $backup
+    if (-not (Test-AppTree $backup $target $oldFiles)) { throw "备份校验失败，未开始覆盖：$backup" }
+    $changed = $true
+    Copy-Tree $new $target
+    if (-not (Test-AppTree $target $new $newList)) { throw '新树清单或文件大小不符' }
+    foreach ($rel in $oldFiles) {
+        if ($newSet.Contains($rel.Replace('/','\'))) { continue }
+        $cand = Safe-Child $target $rel
+        if ([IO.File]::Exists($cand)) { [IO.File]::Delete($cand) }
+    }
+    [IO.File]::Copy($manifest,$oldManifestPath,$true)
+    $proc = Start-Process -FilePath (Join-Path $target 'PS5Haptics.exe') -WorkingDirectory $target -PassThru -ErrorAction Stop
+    if (-not $proc) { throw '未获得新版进程句柄' }
+    if ($proc.WaitForExit(1500) -and $proc.ExitCode -ne 0) { throw "新版启动后异常退出：$($proc.ExitCode)" }
+    $changed = $false
+    $status = 0
+    L '更新完成，新版已通过启动检查'
+    Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+} catch {
+    L ("更新中止：" + $_.Exception.Message)
+    if ($changed) {
+        try {
+            foreach ($rel in $newList) {
+                $r = $rel.Replace('/','\')
+                if ($keepSet.Contains($r.Split('\')[0])) { continue }
+                $cand = Safe-Child $target $r
+                if ($cand.StartsWith($targetFull,[StringComparison]::OrdinalIgnoreCase) -and -not [IO.File]::Exists((Safe-Child $backup $r)) -and [IO.File]::Exists($cand)) { [IO.File]::Delete($cand) }
+            }
+            foreach ($r in ($createdDirs | Sort-Object Length -Descending)) {
+                $cand = Safe-Child $target $r
+                if ([IO.Directory]::Exists($cand) -and -not [IO.Directory]::GetFileSystemEntries($cand).Count) { [IO.Directory]::Delete($cand,$false) }
+            }
+            if (-not $hadManifest -and [IO.File]::Exists($oldManifestPath)) { [IO.File]::Delete($oldManifestPath) }
+            Copy-Tree $backup $target
+            if (-not (Test-AppTree $target $backup $oldFiles)) { throw '还原后的程序树不完整' }
+            L ("已完整回滚原版本，保留救援备份：" + $backup)
+        } catch { L ("回滚未完成，备份保留在：" + $backup + "；" + $_.Exception.Message) }
+    }
+    if ($changed) { try { Start-Process $releases } catch { L ("请手动访问：" + $releases) } }
+} finally {
+    Set-Location $env:TEMP
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+}
+exit $status
 """
     script.write_text(body, 'utf-8-sig')
     return script

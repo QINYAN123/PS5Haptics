@@ -354,8 +354,9 @@ class PadSpeakerTap(threading.Thread):
     def __init__(self, real_name, log, stop_ev):
         super().__init__(daemon=True)
         self.real_name = real_name; self.log = log; self.stop_ev = stop_ev
-        self.buf = collections.deque(); self.lock = threading.Lock(); self.n = 0; self.primed = False; self.underruns = 0; self._need_fade = False
+        self.buf = collections.deque(); self.lock = threading.Lock(); self.n = 0; self.primed = False; self.underruns = 0; self.dropped_blocks = 0; self._need_fade = False
         self._last_sample = 0.0
+        self._lb = None; self._lb_lock = threading.Lock()
         self.source = ''; self.peak = 0.0; self.last_sound = 0.0; self.error = None
 
     def reset(self):
@@ -374,6 +375,7 @@ class PadSpeakerTap(threading.Thread):
             if self.n > 48000 * 0.12:                       # keep latency low: drop old audio
                 while self.n > 48000 * 0.04 and self.buf:
                     self.n -= len(self.buf.popleft())
+                    self.dropped_blocks += 1
                 self._need_fade = True
             fade = False
             if not self.primed:
@@ -414,9 +416,21 @@ class PadSpeakerTap(threading.Thread):
             out = out.copy(); out[:k] *= np.linspace(0.0, 1.0, k, dtype=np.float32)
         return out
 
-    def close(self):
+    def close(self, wait=False):
+        """请求非阻塞停止采集并关闭底层流；仅在 wait=True 时同步等待线程退出。"""
         self.stop_ev.set()
-        if self.is_alive():
+        with self._lb_lock:
+            lb = self._lb
+        if lb is not None:
+            try:
+                client = getattr(lb, 'client', None)
+                if client is not None and hasattr(client, 'Stop'):
+                    client.Stop()
+                else:
+                    lb.close()
+            except Exception:
+                pass
+        if wait and self.is_alive():
             self.join(0.5)
 
     def run(self):
@@ -432,11 +446,16 @@ class PadSpeakerTap(threading.Thread):
             if initialized:
                 comtypes.CoUninitialize()
 
+    def _set_lb(self, lb):
+        with self._lb_lock:
+            self._lb = lb
+
     def _capture(self):
         lb = None; check = 0.0; said = False; self._was_connected = False
         while not self.stop_ev.is_set():
             if lb is not None and self.source == self.real_name:
                 # A device rename must never feed our own output back into the speaker.
+                self._set_lb(None)
                 lb.close()
                 lb = None
                 self.source = ''
@@ -453,18 +472,20 @@ class PadSpeakerTap(threading.Thread):
                     flags = _dualsense_endpoint_flags()
                     for name, dev in render_endpoints():
                         if 'DualSense' in name and name != self.real_name and flags.get(name, (None,))[0] is True:
-                            lb = EndpointLoopback(dev); self.source = name; self._was_connected = True
+                            lb = EndpointLoopback(dev); self._set_lb(lb); self.source = name; self._was_connected = True
                             if lb.ch < 2 or lb.rate != 48000:
+                                self._set_lb(None)
                                 lb.close(); lb = None; continue
                             if not said:
                                 said = True; self.log(f'已接上虚拟手柄的扬声器声道：游戏原生的手柄扬声器音效会转到真手柄（{name}）')
                             break
                 except Exception as exc:
-                    self.error = str(exc); lb = None
+                    self.error = str(exc); self._set_lb(None); lb = None
                 continue
             try:
                 x = lb.read()
             except Exception:                              # virtual pad went away
+                self._set_lb(None)
                 lb.close(); lb = None; self.source = ''; self.last_sound = 0.0; check = 0.0
                 self.reset()
                 continue
@@ -480,5 +501,6 @@ class PadSpeakerTap(threading.Thread):
                 # 10 ms aligns with WASAPI engine period while idle instead of waking 200x/s
                 self.stop_ev.wait(0.005 if self.sounding(0.5) else 0.01)
         if lb is not None:
+            self._set_lb(None)
             lb.close()
 

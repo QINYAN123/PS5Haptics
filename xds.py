@@ -182,6 +182,9 @@ class VirtualDualSense:
         self.proc = None; self.sock = None; self.send_lock = threading.Lock(); self.reader = None
         self.lock = threading.Lock()
         self.right_effect = None; self.left_effect = None; self.trigger_seq = 0
+        self.feedback_gen = 0
+        self._trig_stamp = {'L': (0, 0.0), 'R': (0, 0.0)}
+        self._motor_stamp = (0, 0.0)
         self.rumble = (0, 0); self.compat_rumble = False; self.color = None
         self.native_light_until = 0.
         self.wave = WaveBuffer(); self.frames = collections.Counter(); self.logs = collections.deque(maxlen=50)
@@ -190,6 +193,7 @@ class VirtualDualSense:
         # send their authored speaker sounds there.
         self.spk_peak = 0; self.spk_frames = 0
         self.gate = {'L': None, 'R': None}; self._gate_down = {'L': False, 'R': False}
+        self._gate_fired = {'L': False, 'R': False}
         self._gate_pull = {}
         self.trigger_input = (0.0, 0.0)
         self.trigger_press_times = (None, None)
@@ -217,16 +221,22 @@ class VirtualDualSense:
             self.frames[t] += 1
             if t == 1 and len(p) >= 30:
                 e1, e2 = p[0], p[1]
+                now_ts = time.monotonic()
                 with self.lock:
-                    if e1 & 0x04: self.right_effect = bytes(p[5:16]); self.trigger_seq += 1
-                    if e1 & 0x08: self.left_effect = bytes(p[16:27]); self.trigger_seq += 1
+                    if e1 & 0x04:
+                        self.right_effect = bytes(p[5:16]); self.trigger_seq += 1
+                        self._trig_stamp['R'] = (self._trig_stamp['R'][0] + 1, now_ts)
+                    if e1 & 0x08:
+                        self.left_effect = bytes(p[16:27]); self.trigger_seq += 1
+                        self._trig_stamp['L'] = (self._trig_stamp['L'][0] + 1, now_ts)
                     compatible = bool(e1 & 0x01 or p[4] & 0x04)
                     if compatible or e1 & 0x02:
                         self.compat_rumble = compatible
                         self.rumble = (p[3], p[2]) if compatible else (0, 0)
+                        self._motor_stamp = (self._motor_stamp[0] + 1, now_ts)
                     if e2 & 0x04:
                         self.color = (p[27], p[28], p[29])
-                        self.native_light_until = time.monotonic() + 1.
+                        self.native_light_until = now_ts + 1.
             elif t == 3 and len(p) >= 36:
                 vals = struct.unpack_from('<16h', p, 4)
                 self.wave.push(vals[0::2], vals[1::2])
@@ -359,24 +369,43 @@ class VirtualDualSense:
     # gate[side] = raw threshold (0..255) or None. While set, the game sees that trigger as fully
     # released until the physical trigger passes the threshold (the adaptive "click" point), then
     # fully pressed - so a ready skill fires exactly at the click, not at the game's own early point.
-    def _apply_gate(self, report, enabled=True):
+    def clear_gate_latches(self):
+        """显式清空扳机门控单行程锁存（切模式/切游戏/进隧铠时调用）。"""
+        self._gate_pull.clear()
+        self._gate_down['L'] = self._gate_down['R'] = False
+        self._gate_fired['L'] = self._gate_fired['R'] = False
+
+    def _apply_gate(self, report, enabled=True, force_release=False):
         r = None
         for side, idx, bit in (('L', 5, 0x04), ('R', 6, 0x08)):
+            if force_release:
+                self._gate_pull.pop(side, None)
+                self._gate_down[side] = self._gate_fired[side] = False
+                continue
             raw = report[idx]
             threshold = self.gate.get(side) if enabled else None
             if raw <= 8 and not report[9] & bit:
                 self._gate_pull.pop(side, None)
                 self._gate_down[side] = False
+                self._gate_fired[side] = False
                 thr = threshold
             else:
-                # Keep the same input mapping throughout a physical pull. A
-                # visual state change must not create a new game-side press.
+                # 整段物理行程内保持同一映射，防止视觉状态抖动造成二次按下。
                 thr = self._gate_pull.setdefault(side, threshold)
             if thr is None:
                 self._gate_down[side] = False
                 continue
             down = self._gate_down[side]
-            down = raw > 8 and raw >= (thr - 40 if down else thr)    # hysteresis on release
+            if down:
+                # 已触发状态走滞回释放区间
+                down = raw > 8 and raw >= (thr - 40)
+            else:
+                # 单行程内仅允许首次越过阈值时触发一次，杜绝抖指双发
+                if not self._gate_fired[side] and raw > 8 and raw >= thr:
+                    down = True
+                    self._gate_fired[side] = True
+                else:
+                    down = False
             self._gate_down[side] = down
             if r is None:
                 r = bytearray(report)
@@ -403,7 +432,8 @@ class VirtualDualSense:
             trace.record('mapped', mapped, swapped=self.bike_input.swapped)
         report = self._apply_gate(report, mech == 'other' and bike in ('other', 'unknown')
                                   and not self.bike_input.swapped
-                                  and not self.bike_input.wait_release)
+                                  and not self.bike_input.wait_release,
+                                  force_release=(mech != 'other'))
         if trace is not None:
             trace.record('gated', report)
         stick_key = bytes(report[1:7])
@@ -446,9 +476,36 @@ class VirtualDualSense:
         self.trigger_input = levels
         self.frames['in'] += 1
 
+    def invalidate_feedback(self, reason=''):
+        """切窗、失焦/锁屏或手柄重连后清空旧原生反馈并推进代次，防止旧阻力复生。"""
+        with self.lock:
+            self.feedback_gen += 1
+            self.left_effect = None
+            self.right_effect = None
+            self.rumble = (0, 0)
+            self.compat_rumble = False
+            self._trig_stamp = {'L': (0, 0.0), 'R': (0, 0.0)}
+            self._motor_stamp = (0, 0.0)
+        self.clear_gate_latches()
+
     def triggers(self):
         with self.lock:
             return self.left_effect, self.right_effect, self.trigger_seq
+
+    def trigger_stamps(self):
+        """返回左右扳机各自独立的到达序号与单调时间戳拷贝。"""
+        with self.lock:
+            return dict(self._trig_stamp)
+
+    def triggers_snapshot(self):
+        """原子读取扳机效果、序号、代次与两侧独立时间戳。"""
+        with self.lock:
+            return self.left_effect, self.right_effect, self.trigger_seq, self.feedback_gen, dict(self._trig_stamp)
+
+    def motor_stamp(self):
+        """返回马达反馈独立的到达序号与单调时间戳。"""
+        with self.lock:
+            return self._motor_stamp
 
     def feedback(self):
         with self.lock:

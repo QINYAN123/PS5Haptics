@@ -205,6 +205,7 @@ class HapticOut:
             if self.dev is None:
                 raise LookupError('没有找到 DualSense 音频设备（需要 USB 线或 DS5Dongle 接收器，普通蓝牙不行）')
             self.lock = threading.Lock(); self.xruns = 0; self.overruns = 0; self.failure = None
+            self.pa_underflows = 0; self.pa_overflows = 0
             self.edge = bool(edge or ('edge' in str(self.dev.get('name', '')).lower()))
             self.speaker_safety = SpeakerSafety(edge=self.edge)
             self._use_ring = True
@@ -296,6 +297,12 @@ class HapticOut:
 
     def _callback(self, in_data, frame_count, time_info, status):
         try:
+            if status:
+                # 独立记录 PortAudio 驱动层欠载/溢出，与软件环形缓冲 xruns/overruns 区分
+                if status & getattr(pa, 'paOutputUnderflow', 0x04):
+                    self.pa_underflows = getattr(self, 'pa_underflows', 0) + 1
+                if status & getattr(pa, 'paOutputOverflow', 0x08):
+                    self.pa_overflows = getattr(self, 'pa_overflows', 0) + 1
             out = self._pull_frames(frame_count)
             self.output_peak = max(self.output_peak, float(np.max(np.abs(out[:, 0]), initial=0)))
             return (out.tobytes(), pa.paContinue)
@@ -346,14 +353,14 @@ class HapticOut:
         if self.stream is not None and self.failure is None and time.monotonic() - self._last_cb > 1.5:
             self.failure = OSError('手柄音频输出回调超时')
 
-    def feed(self, left, right, speaker=None, headset=False, block=False):
+    def feed(self, left, right, speaker=None, headset=False, block=False, source=None):
         n = len(left)
         buf = np.zeros((n, 4), np.float32)
         want_edge = bool(getattr(self, 'edge', False))
         if headset != self.speaker_safety.headset or want_edge != getattr(self.speaker_safety, 'edge', False):
             self.speaker_safety = SpeakerSafety(headset=headset, edge=want_edge)
         # Feed zeros too, so filter/limiter tails drain when an event ends.
-        clean = self.speaker_safety.process(np.zeros(n) if speaker is None else speaker)
+        clean = self.speaker_safety.process(np.zeros(n) if speaker is None else speaker, source=source)
         buf[:, 0] = clean; buf[:, 1] = clean
         buf[:, 2] = np.clip(left, -1, 1)
         buf[:, 3] = np.clip(right, -1, 1)

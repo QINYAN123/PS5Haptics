@@ -2,6 +2,7 @@
 from functools import lru_cache
 from pathlib import Path
 import sys
+import threading
 
 import numpy as np
 from PIL import Image
@@ -10,6 +11,7 @@ from ds_hid import effect_zones
 from ww_bike import hud_feature
 
 MECH_HUD_TTL = 0.45
+MECH_LOSS_CONFIRM_TTL = 2.5
 
 # 3840x2160 基准下的 HUD 检测框，全部位于 WWVision.region (2221, 1220, 3722, 2050) 内。
 MECH_BOXES = {
@@ -100,6 +102,7 @@ class MechHud:
     """《鸣潮》4.0 隧铠 HUD 状态机，支持首帧保护、双帧确认与快速退出。"""
 
     def __init__(self, templates=None):
+        self._lock = threading.RLock()
         self.error = None
         try:
             raw = mech_templates() if templates is None else templates
@@ -112,19 +115,24 @@ class MechHud:
 
     def reset(self):
         """清零全部内部状态与去重缓存。"""
+        with self._lock:
+            self._finish_locked()
+            self._events = []
+            self._frame = None
+            self._frame_id = None
+            self._pending_frame = None
+
+    def _finish_locked(self):
         self.state = ('other', 0.0)
         self.confirmed = False
-        self._enter_streak = 0
-        self._overclock_streak = 0
+        self._enter_streak = self._overclock_streak = 0
         self._last_mode = 'other'
-        self._events = []
-        self._frame = None
-        self._frame_id = None
+        self._last_seen = None
 
-    def _emit_exit_if_confirmed(self):
+    def _exit_locked(self):
         if self.confirmed:
             self._events.append(('ww', 'mech_exit', 'off'))
-            self.confirmed = False
+        self._finish_locked()
 
     def _score_crop(self, crop, key):
         if crop.ndim != 3 or crop.size == 0 or crop.shape[2] < 3:
@@ -137,26 +145,21 @@ class MechHud:
 
     def update(self, frame, pixel, now, frame_id=None):
         """喂入一帧 BGR/BGRA 截图与坐标映射函数 `pixel(x, y)`，更新隧铠模态。"""
-        if self.templates is None or frame is None:
-            return
-        # 与 BikeHud 一致：持有上一帧引用防止对象地址复用，有 frame_id 时优先按 id 去重。
-        if frame_id is None:
-            if frame is self._frame:
+        with self._lock:
+            self.expire_if_lost(now)
+            if self.templates is None or frame is None:
                 return
-            self._frame = frame
-        elif frame_id == self._frame_id:
-            return
-        self._frame_id = frame_id
+            # 与 BikeHud 一致：持有上一帧引用防止对象地址复用，有 frame_id 时优先按 id 去重。
+            if frame_id is None:
+                if frame is self._frame:
+                    return
+                self._frame = frame
+            elif frame_id == self._frame_id:
+                return
+            self._frame_id = frame_id
+            token = self._pending_frame = object()
 
-        # 若上一状态已经超过 TTL，先收尾触发 exit，再把当前帧作为新一轮判定。
-        prev_mode, prev_deadline = self.state
-        if prev_mode != 'other' and now >= prev_deadline:
-            self._emit_exit_if_confirmed()
-            self.state = ('other', 0.0)
-            self._enter_streak = 0
-            self._overclock_streak = 0
-            self._last_mode = 'other'
-
+        # 特征提取不占用状态锁，音频线程读快照无需等待图像处理。
         def crop_box(name):
             bx0, by0, bx1, by1 = MECH_BOXES[name]
             x0, y0 = pixel(bx0, by0)
@@ -180,72 +183,74 @@ class MechHud:
         ground_hit = top_ok and not flight_hit and (l2_ground >= 0.55 or r1_ground >= 0.55)
         top_only = top_mech >= 0.72 and top_mech > top_norm + 0.30 and not flight_hit and not ground_hit
 
-        if ground_hit:
-            if r2_burst_ratio(r2_crop) >= R2_BURST_THRESHOLD:
-                self._overclock_streak += 1
-            else:
+        burst = ground_hit and r2_burst_ratio(r2_crop) >= R2_BURST_THRESHOLD
+        with self._lock:
+            if token is not self._pending_frame:
+                return
+            if ground_hit:
+                if burst:
+                    self._overclock_streak += 1
+                else:
+                    self._overclock_streak = 0
+            elif flight_hit:
                 self._overclock_streak = 0
-        elif not top_only:
-            self._overclock_streak = 0
 
-        if flight_hit:
-            raw_mode = 'flight'
-        elif ground_hit:
-            raw_mode = 'overclock' if self._overclock_streak >= 2 else 'ground'
-        elif top_only:
-            raw_mode = self._last_mode if self._last_mode in ('ground', 'overclock', 'flight') else 'ground'
-        else:
-            raw_mode = 'other'
+            if flight_hit:
+                raw_mode = 'flight'
+            elif ground_hit:
+                raw_mode = 'overclock' if self._overclock_streak >= 2 else 'ground'
+            elif top_only:
+                raw_mode = self._last_mode if self._last_mode in ('ground', 'overclock', 'flight') else 'ground'
+            else:
+                raw_mode = 'other'
 
-        if raw_mode != 'other':
-            was_confirmed = self.confirmed
-            last_mode = self._last_mode
-            self.state = (raw_mode, now + MECH_HUD_TTL)
-            self._enter_streak += 1
-            self._last_mode = raw_mode
-            if not was_confirmed and self._enter_streak >= 2:
-                self.confirmed = True
-                self._events.append(('ww', 'mech_enter', raw_mode))
-                if raw_mode == 'flight':
-                    self._events.append(('ww', 'mech_flight', 'on'))
-                elif raw_mode == 'overclock':
-                    self._events.append(('ww', 'mech_overclock', 'ready'))
-            elif was_confirmed:
-                if raw_mode == 'flight' and last_mode != 'flight':
-                    self._events.append(('ww', 'mech_flight', 'on'))
-                elif raw_mode == 'overclock' and last_mode != 'overclock':
-                    self._events.append(('ww', 'mech_overclock', 'ready'))
-        else:
-            self._enter_streak = 0
-            if top_norm >= 0.65 and top_mech < 0.35:
-                self._emit_exit_if_confirmed()
-                self.state = ('other', 0.0)
-                self._last_mode = 'other'
-            elif now >= self.state[1]:
-                self._emit_exit_if_confirmed()
-                self.state = ('other', 0.0)
-                self._last_mode = 'other'
+            if raw_mode != 'other':
+                self._last_seen = now
+                was_confirmed = self.confirmed
+                last_mode = self._last_mode
+                self.state = (raw_mode, now + MECH_HUD_TTL)
+                self._enter_streak += 1
+                self._last_mode = raw_mode
+                if not was_confirmed and self._enter_streak >= 2:
+                    self.confirmed = True
+                    self._events.append(('ww', 'mech_enter', raw_mode))
+                    if raw_mode == 'flight':
+                        self._events.append(('ww', 'mech_flight', 'on'))
+                    elif raw_mode == 'overclock':
+                        self._events.append(('ww', 'mech_overclock', 'ready'))
+                elif was_confirmed:
+                    if raw_mode == 'flight' and last_mode != 'flight':
+                        self._events.append(('ww', 'mech_flight', 'on'))
+                    elif raw_mode == 'overclock' and last_mode != 'overclock':
+                        self._events.append(('ww', 'mech_overclock', 'ready'))
+            else:
+                self._enter_streak = 0
+                if top_norm >= 0.65 and top_mech < 0.35:
+                    self._exit_locked()
+
+    def snapshot(self, now):
+        """只读短租约；扳机释放不等同于确认退出。"""
+        with self._lock:
+            return self.state if now < self.state[1] else ('other', 0.0)
+
+    def expire_if_lost(self, now):
+        """确认长时间失联时，仅发一次退出事件。"""
+        with self._lock:
+            if self._last_seen is not None and now >= self._last_seen + MECH_LOSS_CONFIRM_TTL:
+                self._pending_frame = None
+                self._exit_locked()
 
     def current(self, now):
-        """返回 `(mode, deadline)`；超时自动发出 `mech_exit` 并回到 `('other', 0.0)`。"""
-        if self.templates is None:
-            return ('other', 0.0)
-        mode, deadline = self.state
-        if mode != 'other' and now < deadline:
-            return self.state
-        if self.confirmed or mode != 'other':
-            self._emit_exit_if_confirmed()
-            self.state = ('other', 0.0)
-            self._enter_streak = 0
-            self._overclock_streak = 0
-            self._last_mode = 'other'
-        return ('other', 0.0)
+        """兼容原调用方，在查询前推进长时失联。"""
+        with self._lock:
+            self.expire_if_lost(now)
+            return self.snapshot(now)
 
     def poll_events(self):
         """取出并清空待消费的隧铠事件列表。"""
-        events = self._events
-        self._events = []
-        return events
+        with self._lock:
+            events, self._events = self._events, []
+            return events
 
 
 def _scale_effect(zones, scale):

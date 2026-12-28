@@ -14,7 +14,7 @@ from ww_geometry import Rect, clamp_rect
 
 GammaMode = Literal["srgb", "2.2"]
 _SETTING = re.compile(r"^\s*(ToneMapUINits|SwapChainGammaCorrection)\s*=\s*([^;#\s]+)\s*(?:[;#].*)?$", re.I)
-_COLOR = re.compile(rb"SetColorSpace1\s*\(\s*ColorSpace\s*=\s*12\b", re.I)
+_COLOR = re.compile(rb"SetColorSpace1\s*\(\s*ColorSpace\s*=\s*(\d{1,10})\b", re.I)
 _RESIZE = re.compile(rb"\bResizeBuffers(?:1)?\b", re.I)
 
 
@@ -76,6 +76,7 @@ class HDRMonitor:
         self._offset = 0
         self._pending = b""
         self._tail = b""
+        self.color_space = "unknown"
         self.hdr_seen = False
         self.resize_at: float | None = None
         self.in_recovery = False
@@ -86,8 +87,12 @@ class HDRMonitor:
             info = path.stat()
             key = info.st_ino, info.st_mtime_ns, info.st_size
             if key != self._ini_key:
-                self.settings = parse_ini(_read_text(path), self.settings)
+                self.settings = parse_ini(_read_text(path))
                 self._ini_key = key
+        except FileNotFoundError:
+            self.settings = HDRSettings()
+            self._ini_key = None
+            self.in_recovery = False
         except OSError:
             pass
 
@@ -96,9 +101,14 @@ class HDRMonitor:
         lines = (self._pending + data).split(b"\n")
         self._pending = lines.pop()[-65536:]
         for line in lines:
-            if _COLOR.search(line):
-                self.hdr_seen = True
+            match = _COLOR.search(line)
+            if match:
+                # 仅认 DXGI 标准枚举：0=SDR、1=线性 scRGB、12=PQ；10 为 YCbCr，避免误判为 HDR。
+                value = int(match[1])
+                self.color_space = {0: 'sdr', 1: 'scrgb', 12: 'pq'}.get(value, 'unknown')
+                self.hdr_seen = value in (1, 12)
                 self.resize_at = None
+                self.in_recovery = False
             elif self.hdr_seen and self.resize_at is None and _RESIZE.search(line):
                 self.resize_at = now
 
@@ -132,7 +142,7 @@ class HDRMonitor:
         except OSError:
             return self.settings
         self.in_recovery = bool(
-            self.recovery and self.settings.renodx and self.hdr_seen
+            self.recovery and self.settings.renodx and self.color_space == "pq"
             and self.resize_at is not None and now - self.resize_at >= 2.0
         )
         if self.in_recovery:

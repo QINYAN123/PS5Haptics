@@ -2,6 +2,7 @@
 from functools import lru_cache
 import math
 from pathlib import Path
+import sys
 
 import numpy as np
 from PIL import Image
@@ -33,7 +34,7 @@ def hud_feature(image):
 
 @lru_cache(maxsize=1)
 def hud_templates():
-    with np.load(Path(__file__).resolve().parent / 'models' / 'ww-bike-hud.npz') as data:
+    with np.load(Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent)) / 'models' / 'ww-bike-hud.npz') as data:
         return {name: data[name] for name in HUD_BOXES}
 
 
