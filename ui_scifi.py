@@ -794,8 +794,12 @@ def ww_status_text(stats):
         parts.append(tr(mech_labels[mech_mode]))
     if 'native' in stats.get('ww_trig_source', ()):
         parts.append(tr('4.0 原生扳机协同中'))
-    if stats.get('ww_native_haptics'):
+    if stats.get('ww_native_haptics') == 'direct':
+        parts.append(tr('游戏直连真手柄（请重启游戏恢复完整透传）'))
+    elif stats.get('ww_native_haptics') == 'virtual':
         parts.append(tr('4.0 原生触感共存'))
+    elif stats.get('ww_native_haptics') == 'no_virtual':
+        parts.append(tr('未收到虚拟手柄回执（已启用非空扳机保活）'))
     return '  ·  '.join(parts)
 
 
@@ -853,8 +857,6 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         'ww_combat_fx': tk.BooleanVar(value=cfg.get('ww_combat_fx', True)),
         'ww_resonance_fx': tk.BooleanVar(value=cfg.get('ww_resonance_fx', True)),
         'auto_unmute_pad': tk.BooleanVar(value=cfg.get('auto_unmute_pad', True)),
-        'ww_speaker_chime': tk.BooleanVar(value=cfg.get('ww_speaker_chime', True)),
-        'ww_speaker_voice': tk.BooleanVar(value=cfg.get('ww_speaker_voice', True)),
         'ww_click_gate': tk.BooleanVar(value=cfg.get('ww_click_gate', True)), 'game_profiles': tk.BooleanVar(value=cfg.get('game_profiles', True)), 'capture': tk.StringVar(value=cfg.get('capture', '自动')), 'speaker_scene': tk.BooleanVar(value=cfg.get('speaker_scene', True)),
     }
     PCT = ('grip_gain', 'trigger_gain', 'rumble_gain', 'speaker_volume', 'speaker_gain', 'cinema_rumble', 'cinema_kick', 'cinema_trigger',
@@ -899,7 +901,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         if vals.get('fusion') == '仅游戏震动' and 'trigger_mode' not in saved.get(sc, {}):
             vals['trigger_mode'] = '纯用游戏'                 # that old choice also left the triggers to the game
         vals['fusion'] = FUSION_ALIAS.get(vals.get('fusion'), vals.get('fusion', '叠加'))
-        if vals['speaker_mode'] not in SPEAKER_MODES: vals['speaker_mode'] = '全部游戏声'
+        if vals['speaker_mode'] not in SPEAKER_MODES: vals['speaker_mode'] = '特殊事件'
         if vals.get('speaker_eq') not in SPEAKER_EQS: vals['speaker_eq'] = '原味'
         SV[sc] = make_vars(vals)
 
@@ -1463,9 +1465,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
     Toggle(p.body, '战斗打击感增强', V['ww_combat_fx'],
            '普通战斗中结合按键与瞬间打击声，让普攻命中、极限闪避和弹刀的手感更清晰。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '共鸣技能与强化 E / R1 适配', V['ww_resonance_fx'],
-           '识别共鸣技能、发光或换形的强化 E（如龙喷），以及右侧 R1 特殊技能。每种技能都有独立的握把震动和扬声器音效。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
-    Toggle(p.body, '技能提示音', V['ww_speaker_chime'], '平时静音。大招、声骸或回路释放时，强化共鸣技能（如龙喷）或 R1 特殊技能解锁、释放时，手柄扬声器会播放专属提示音。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
-    Toggle(p.body, '释放后台词', V['ww_speaker_voice'], '「特殊事件」模式下，大招、声骸、回路、强化 E 或 R1 特殊技能释放后，仅短暂播放识别到的游戏角色台词。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
+           '识别共鸣技能、强化 E（如龙喷）和右侧 R1 特殊技能，通过不同握把震动区分。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '扳机按到咔哒点才释放', V['ww_click_gate'], '技能就绪时，扳机要按过咔哒点游戏才收到按键，不会误放技能（仅原生透传）', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
     Toggle(p.body, '鸣潮事件特调', V['ww_fx'], '默认开启。大招、声骸和共鸣回路特殊技追加握把反馈，原生触感直连时仍保留。', color=GREEN, wrap=820).pack(fill='x', pady=px(4))
 
@@ -1737,7 +1737,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
                 fr = tk.Frame(pnl.body, bg=PANEL); fr.pack(fill='x', pady=(0, px(6)))
                 tk.Label(fr, text=label, bg=PANEL, fg=TEXT, font=(ZH, 10), width=6 if i18n.LANG == 'zh' else 10, anchor='w').pack(side='left')
                 Segmented(fr, sv[key], values, cell=116, color=col, rec=rec_v).pack(side='left')
-            tk.Label(pnl.body, text='叠加 = 游戏效果和本软件效果一起；替换 = 只用本软件的；纯用游戏 = 关掉本软件的，只用游戏自己的；关闭 = 彻底停用左右自适应扳机电机（完全消除扳机齿轮声）。握把选纯用游戏时，事件特调也一起关掉；扬声器选特殊事件时，游戏不发声手柄就安静。\n'
+            tk.Label(pnl.body, text='叠加 = 游戏效果和本软件效果一起；替换 = 只用本软件的；纯用游戏 = 关掉本软件的，只用游戏自己的；关闭 = 彻底停用左右自适应扳机电机（完全消除扳机齿轮声）。握把选纯用游戏时，事件特调也一起关掉。特殊事件优先播放原生手柄声音，也支持自定义 WAV。\n'
                      '扳机同一时间只能跑一个效果，所以叠加时，游戏在用的那一侧归游戏，另一侧归本软件。自动 = 游戏发过扳机效果就交给游戏并记住，没发过就用本软件的。',
                      bg=PANEL, fg=DIM, font=(ZH, 9), anchor='w', justify='left', wraplength=px(900)).pack(fill='x', pady=(px(2), px(8)))
             NeonButton(pnl.body, '重置让位记录', reset_caps, w=150, h=32, size=10).pack(anchor='w')
@@ -1824,9 +1824,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
         Slider(pnl.body, '音量增益', sv['speaker_gain'], 50, 800, color=BLUE, step=10,
                hint='默认 1.5x；偏小可调高（最高 8.0x），偏大或爆音可调低', fmt=lambda v: f'{v / 100:.1f}x').pack(fill='x', pady=(px(4), 0))
         tk.Label(pnl.body, justify='left', anchor='w', bg=PANEL, fg=DIM, font=(ZH, 9), wraplength=px(900), text=(
-            '已取消人工 EQ 和锁死高倍自动增益，并针对普通版与 Edge 精英手柄分别做硬件安全限幅防爆音。\n'
-            '仅技能提示音：平时静音，在技能就绪、释放或隧铠切态时播放提示音；特殊事件：平时静音，优先透传游戏原生扬声器音效，并支持技能提示音与释放后台词窗口。\n'
-            '全部游戏声：播放完整游戏声音。音量增益默认 1.5x，爆音可调低。手柄插了耳机时从耳机出声。')).pack(fill='x', pady=(px(8), 0))
+            '关闭：不输出。特殊事件：平时静音，游戏原生手柄声音优先；可在软件目录 sounds/ 放入自定义 .wav。全部游戏声：播放完整游戏声音。')).pack(fill='x', pady=(px(8), 0))
         pnl = Panel(f, '操作触感', 'CONTROLS', accent=GREEN); pnl.pack(fill='x', pady=(0, px(10)))
         grid = tk.Frame(pnl.body, bg=PANEL); grid.pack(fill='x')
         for i, (text, key, sub_text) in enumerate((('按键', 'button_haptics', '按下和松开时，对应一侧的握把轻点一下'),
@@ -3118,8 +3116,6 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
                 spk_state = s.get('spk_eff') or current.get('speaker_mode')
                 if current.get('speaker_mode') == '关闭':
                     spk_label = tr('关闭')
-                elif current.get('speaker_mode') == '特殊事件' and spk_state == '全部游戏声':
-                    spk_label = tr('游戏未使用手柄扬声器，已切换全部游戏声')
                 else:
                     spk_label = tr(spk_state)
                 spk_text = (f"{spk_label}  ·  电平 {'▮' * int(min(1, spv) * 12):<12} {spv:.2f}"

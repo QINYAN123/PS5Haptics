@@ -1,13 +1,10 @@
 """Version, author and project links (sidebar, update check, docs, release packaging)."""
-VERSION = '2.7.0'
-RELEASE_TITLE = '鸣潮 4.0 真体感大改 · 机甲实震 · 技能必响版'
+VERSION = '2.7.1'
+RELEASE_TITLE = '扬声器精简与扳机保活热修'
 RELEASE_HIGHLIGHTS = [
-    '自动取消 DualSense 音频端点静音并恢复音量，不改主音箱',
-    '原生手柄声音优先，直连不再关闭技能提示音或砍半触感',
-    '隧铠战斗稳定识别，攻击、推进与飞行引擎带来实时震动',
-    '共鸣技能、强化 E 与 R1 特殊技能加入独立触感与音效',
-    '大招、声骸与共鸣回路释放时播放专属手柄提示音',
-    '普通攻击命中、极限闪避与弹刀按音频瞬态增强反馈',
+    '特殊事件优先播放原生手柄声音；未放自定义 WAV 时保持静音',
+    '自定义 WAV 只受扬声器音量控制，不叠加游戏声音增益',
+    '游戏直连真手柄时提示重启，并定期补发有效扳机效果',
 ]
 AUTHOR = '轻言black'
 GITHUB_USER = 'QINYAN123'

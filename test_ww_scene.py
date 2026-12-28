@@ -369,7 +369,7 @@ class TestScene(TestCase):
         self.assertTrue(v.states(5.5)['liberation'])
 
     def test_liberation_survives_badge_arbitration_then_black_and_flat(self):
-        from ps5_haptics_app import _voice_window_allowed
+        from ps5_haptics_app import _event_playback_allowed
         v = self.badge_fixture()
         v.poll()
         v.physical_presses[1] = 2.18
@@ -384,19 +384,19 @@ class TestScene(TestCase):
         self.image.fill(0)
         self.tick(17, 3.4)
         self.tick(18, 3.5)
-        self.assertTrue(_voice_window_allowed(v, 3.5, True, False))
-        self.assertFalse(_voice_window_allowed(v, 3.5, False, False))
-        self.assertFalse(_voice_window_allowed(v, 3.5, True, True))
+        self.assertTrue(_event_playback_allowed(v, 3.5, True, False))
+        self.assertFalse(_event_playback_allowed(v, 3.5, False, False))
+        self.assertFalse(_event_playback_allowed(v, 3.5, True, True))
         self.image.fill(38)
         self.tick(19, 4.39)
-        self.assertTrue(_voice_window_allowed(v, 4.39, True, False))
+        self.assertTrue(_event_playback_allowed(v, 4.39, True, False))
         self.assertEqual(v.poll().count(('ww', 'liberation', 'cast')), 1)
         self.tick(20, 4.41)
         self.assertEqual(v.scene, Scene.MENU_SUPPRESSED)
-        self.assertFalse(_voice_window_allowed(v, 4.41, True, False))
+        self.assertFalse(_event_playback_allowed(v, 4.41, True, False))
 
     def test_black_cast_cancelled_by_wheel_switch_reset_or_focus_loss(self):
-        from ps5_haptics_app import _voice_window_allowed
+        from ps5_haptics_app import _event_playback_allowed
         for stop in ('wheel', 'switch', 'reset', 'focus'):
             with self.subTest(stop=stop):
                 self.setUp()
@@ -410,7 +410,7 @@ class TestScene(TestCase):
                 self.assertTrue(v.cinematic_active(2.4))
                 if stop == 'wheel':
                     v.notify_hat(6, 2.41)
-                    self.assertFalse(_voice_window_allowed(v, 2.8, True, False))
+                    self.assertFalse(_event_playback_allowed(v, 2.8, True, False))
                 elif stop == 'switch':
                     v.notify_hat(2, 2.5)
                 elif stop == 'reset':
@@ -419,7 +419,7 @@ class TestScene(TestCase):
                     self.tracker.poll.return_value = replace(self.window, foreground=False)
                 self.tick(15, 2.8)
                 self.assertFalse(v.cinematic_active(2.8))
-                self.assertFalse(_voice_window_allowed(v, 2.8, True, False))
+                self.assertFalse(_event_playback_allowed(v, 2.8, True, False))
 
     def test_badge_menu_blocks_mech_update_until_recovery(self):
         v = self.badge_fixture()

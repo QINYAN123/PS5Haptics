@@ -187,6 +187,7 @@ class VirtualDualSense:
         self._motor_stamp = (0, 0.0)
         self.rumble = (0, 0); self.compat_rumble = False; self.color = None
         self.native_light_until = 0.
+        self.last_virtual_at = self.last_wave_at = 0.
         self.wave = WaveBuffer(); self.frames = collections.Counter(); self.logs = collections.deque(maxlen=50)
         # the game's OWN controller-speaker channels (front L/R of the pad's audio): VIIPER measures their
         # peak before decimating the haptic channels. Games with native pad-speaker support (e.g. 影之刃零)
@@ -223,6 +224,8 @@ class VirtualDualSense:
                 e1, e2 = p[0], p[1]
                 now_ts = time.monotonic()
                 with self.lock:
+                    if e1 & 0x0f or p[4] & 0x04 or e2 & 0x04:
+                        self.last_virtual_at = now_ts
                     if e1 & 0x04:
                         self.right_effect = bytes(p[5:16]); self.trigger_seq += 1
                         self._trig_stamp['R'] = (self._trig_stamp['R'][0] + 1, now_ts)
@@ -239,9 +242,14 @@ class VirtualDualSense:
                         self.native_light_until = now_ts + 1.
             elif t == 3 and len(p) >= 36:
                 vals = struct.unpack_from('<16h', p, 4)
+                # 以非静音包的收包时间为准，避免切窗后缓冲区残留被当作新反馈。
+                if any(vals):
+                    self.last_wave_at = time.monotonic()
                 self.wave.push(vals[0::2], vals[1::2])
                 if len(p) >= 40:
                     pk = max(struct.unpack_from('<2H', p, 36))
+                    if pk:
+                        self.last_virtual_at = time.monotonic()
                     if pk > self.spk_peak: self.spk_peak = pk
                     if pk > 300: self.spk_frames += 1          # ~-40 dBFS: the game is really using the pad speaker
         except Exception:
@@ -480,6 +488,7 @@ class VirtualDualSense:
         """切窗、失焦/锁屏或手柄重连后清空旧原生反馈并推进代次，防止旧阻力复生。"""
         with self.lock:
             self.feedback_gen += 1
+            self.last_virtual_at = self.last_wave_at = 0.
             self.left_effect = None
             self.right_effect = None
             self.rumble = (0, 0)

@@ -36,14 +36,14 @@ from ww_scene import Scene
 from ww_bike import BoostResistance, DIVE_EFFECT
 from ww_mech import mech_trigger_effects
 from ww_rules import STATE_TRIGGERS, HINT_RULES, MECH_RULE_NAMES, hint_enabled
-from speaker_cue import TargetedSpeakerMixer
+from speaker_cue import CustomWavSpeaker
 
 ROOT = pathlib.Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else pathlib.Path(__file__).resolve().parent
 CONFIG = ROOT / 'config.json'
 NATIVE_SPK_BASE = 1.0
 DEFAULTS = {'grip_profile': '均衡', 'trigger_profile': '均衡冲击', 'grip_gain': 1.0, 'trigger_gain': 1.0,
             'skip_center': True, 'foreground_exe': '', 'source_hint': '',
-            'mode': '原生透传', 'fusion': '叠加', 'trigger_mode': '自动', 'rumble_gain': 1.0, 'speaker_mode': '特殊事件', 'speaker_eq': '原味', 'speaker_volume': 0.8, 'speaker_gain': 1.5, 'haptic_style': '游戏', 'ww_defaults_ver': 4, 'ww_fx': True, 'ww_enabled': True,
+            'mode': '原生透传', 'fusion': '叠加', 'trigger_mode': '自动', 'rumble_gain': 1.0, 'speaker_mode': '特殊事件', 'speaker_eq': '原味', 'speaker_volume': 0.8, 'speaker_gain': 1.5, 'haptic_style': '游戏', 'ww_defaults_ver': 5, 'ww_fx': True, 'ww_enabled': True,
             'cinema_rumble': 1.0, 'cinema_kick': 1.0, 'cinema_trigger': 1.0, 'music_kick': 1.0, 'music_tick': 1.0, 'music_trigger': 1.0, 'record_native': False, 'event_fx': True,
             'trigger_press_gate': True, 'ps_screenshot': False, 'ps_screenshot_mode': SHOT_DEFAULT_MODE, 'pad_layout': '自动识别',
             **trigger_presets.scene_defaults(), 'user_games': [],
@@ -53,7 +53,7 @@ DEFAULTS = {'grip_profile': '均衡', 'trigger_profile': '均衡冲击', 'grip_g
             'ww_concerto_fx': True, 'ww_combat_detection': True, 'ww_boss_fx': True,
             'ww_freeze_compensation': True, 'ww_lightbar_hint': True,
             'ww_combat_fx': True, 'ww_resonance_fx': True, 'auto_unmute_pad': True,
-            'ww_mech_fx': True, 'ww_speaker_chime': True, 'ww_speaker_voice': True,
+            'ww_mech_fx': True, 'ww_speaker_chime': False, 'ww_speaker_voice': False,
             'ww_vision': True, 'ww_skill_icons': True, 'ww_skill_shadow': False, 'ww_click_gate': True, 'ww_bike_swap': True, 'ww_bike_audio': True, 'game_profiles': True, 'capture': '自动', 'speaker_scene': True}
 
 
@@ -247,6 +247,14 @@ def migrate_config(cfg):
         cfg.update(dict.fromkeys(WW_V250_ENHANCEMENTS, True), ww_defaults_ver=3)
     if version < 4:
         cfg.update(dict.fromkeys(WW_V270_ENHANCEMENTS, True), ww_defaults_ver=4)
+    if version < 5:
+        cfg.update(ww_defaults_ver=5, ww_speaker_chime=False, ww_speaker_voice=False)
+        scenes = cfg.get('scenes')
+        for section in [cfg, *(scenes.values() if isinstance(scenes, dict) else ())]:
+            if isinstance(section, dict):
+                for key in ('speaker_mode', 'custom_speaker_mode'):
+                    if section.get(key) in ('仅技能提示音', '技能提示音'):
+                        section[key] = '特殊事件'
     cfg.pop('pbz_fx', None)
     cfg.pop('pbz_log_dir', None)
     return cfg
@@ -442,9 +450,11 @@ def make_fg_session(exe, pid, full_path=''):
     return exe, int(pid or 0), verified, path
 
 
-def _reset_changed_session(previous, current, vpad, hid, mixer, stuck):
+def _reset_changed_session(previous, current, vpad, hid, mixer, stuck, feedback=None, now=None):
     if previous == current:
         return False
+    if feedback is not None:
+        feedback.reset(time.monotonic() if now is None else now)
     if vpad is not None:
         vpad.invalidate_feedback('foreground_change')
     try:
@@ -461,11 +471,16 @@ def is_verified_ww_audio_source(from_endpoint, audio_exe, fg_exe, ww_identity_ok
                 and audio_pid and audio_pid == fg_pid)
 
 
-def _step_targeted_speaker(mixer, left, right, silence, verified, enable_chime, enable_voice, now):
-    # 禁用语音时混音器仍会写预卷，拒绝的音源只能送静音。
-    if not verified:
-        left = right = silence
-    return mixer.step(left, right, enable_chime=enable_chime, enable_voice=verified and enable_voice, now=now)
+def _step_targeted_speaker(mixer, volume):
+    pcm = mixer.render(HOP)
+    return None if pcm is None else pcm * np.float32(np.clip(volume, 0., 1.))
+
+
+def trigger_refresh_interval(native_ww, direct, virtual_active, foreground_age, effects):
+    """仅给直连或持续无虚拟回执的非空效果保活，不循环发送 OFF。"""
+    if native_ww and not virtual_active and (direct or foreground_age > 5.) and not all(map(off, effects)):
+        return .25
+    return None
 
 
 def foreground_exe(hwnd=None):
@@ -755,17 +770,49 @@ class RealPadProbe:
         return self.direct
 
 
+class WWFeedback:
+    """每个前台会话独立跟踪真实收包时间与告警，避免锁存的效果延长活跃期。"""
+    def __init__(self, now):
+        self.reset(now)
+
+    def reset(self, now):
+        self.probe = RealPadProbe()
+        self.direct_logged = self.no_virtual_logged = False
+        self.clear_activity(now)
+
+    def clear_activity(self, now):
+        self.fg_since = now
+        self.last_virtual_at = self.virtual_until = 0.
+
+    def update(self, now, vpad, tap, direct, log):
+        wave_at = getattr(vpad, 'last_wave_at', 0.)
+        if wave_at and wave_at >= self.fg_since:
+            self.virtual_until = wave_at + 1.5
+        latest = max(wave_at, getattr(vpad, 'last_virtual_at', 0.), getattr(tap, 'last_sound', 0.))
+        if latest >= self.fg_since:
+            self.last_virtual_at = max(self.last_virtual_at, latest)
+        recent = self.last_virtual_at > 0 and now - self.last_virtual_at < 15.
+        if now < self.virtual_until or (recent and not direct):
+            return 'virtual'
+        if direct:
+            if not self.direct_logged:
+                log('警告：鸣潮正直连真手柄，游戏清零包可能冲掉自适应扳机，防误触门控无效。已启用非空扳机保活补发；请保持本软件运行并重启一次《鸣潮》，恢复完整原生透传。')
+                self.direct_logged = True
+            return 'direct'
+        if now - self.fg_since > 5.:
+            if not self.no_virtual_logged:
+                log('鸣潮已超过 5 秒未收到虚拟手柄回执，已启用非空扳机保活补发。若游戏未使用虚拟手柄，建议保持本软件运行并重启游戏。')
+                self.no_virtual_logged = True
+            return 'no_virtual'
+        return ''
+
+
 def speaker_route(mode, pure, native_speaking, direct_speaking):
     if mode == '关闭':
         return '关闭'
     if mode == '全部游戏声':
         return '全部游戏声'
-    if mode == '仅技能提示音':
-        if native_speaking:
-            return '游戏原生'
-        if direct_speaking:
-            return '游戏接管'
-        return '静默' if pure else '技能提示音'
+    mode = SPEAKER_MODE_ALIAS.get(mode, mode)
     if mode == '特殊事件':
         if native_speaking:
             return '游戏原生'
@@ -783,11 +830,6 @@ _SKILL_CUES = {
     ('resonance', 'enhanced_cast'): 'resonance_enhanced_cast', ('resonance', 'cast'): 'resonance_cast',
     ('special_skill', 'ready'): 'special_skill_ready', ('special_skill', 'cast'): 'special_skill_cast',
 }
-_SKILL_VOICES = {('liberation', 'cast'): 'liberation', ('echo', 'cast'): 'echo',
-                 ('forte', 'release'): 'forte', ('resonance', 'enhanced_cast'): 'resonance_enhanced',
-                 ('special_skill', 'cast'): 'special_skill'}
-
-
 def _poll_endpoint(guard, now, real_out, tap, enabled, stats, log, log_at):
     # 置空同时撤销在途旧端点检查；启用时由守卫自己按 3 秒节流。
     name = real_out if enabled and isinstance(real_out, str) and 'dualsense' in real_out.casefold() else None
@@ -802,24 +844,22 @@ def _poll_endpoint(guard, now, real_out, tap, enabled, stats, log, log_at):
 
 
 def _skill_speaker(mixer, key, now, mode, cfg, verified):
-    if not verified or mode not in ('特殊事件', '仅技能提示音'):
+    if not verified or SPEAKER_MODE_ALIAS.get(mode, mode) != '特殊事件':
         return
     if key[0] in ('resonance', 'special_skill') and not cfg.get('ww_resonance_fx', True):
         return
-    if key in _SKILL_CUES and cfg.get('ww_speaker_chime', True):
+    if key in _SKILL_CUES:
         mixer.trigger_cue(_SKILL_CUES[key], now)
-    if key in _SKILL_VOICES and mode == '特殊事件' and cfg.get('ww_speaker_voice', True):
-        mixer.trigger_cast(_SKILL_VOICES[key], now)
 
 
 def _effective_speaker(mode, pure, tap, verified_ww, takeover, fg, game_speaker_active):
-    dedicated = mode in ('特殊事件', '仅技能提示音')
+    dedicated = SPEAKER_MODE_ALIAS.get(mode, mode) == '特殊事件'
     native_sound = dedicated and tap is not None and tap.sounding(0.7)
     other_direct = not verified_ww and not takeover and fg not in NOT_GAMES and game_speaker_active
     return speaker_route(mode, pure, native_sound, other_direct)
 
 
-def _voice_window_allowed(vision, now, verified_ww, riding_bike):
+def _event_playback_allowed(vision, now, verified_ww, riding_bike):
     # 视觉线程统一管理播片截止时间，失焦和真实轮盘可立即撤销。
     if (not verified_ww or riding_bike or vision is None or vision.scene == Scene.MENU_SUPPRESSED
             or vision._menu_open(now)):
@@ -1329,11 +1369,9 @@ class Runner:
             except Exception: pass
             eng = HapticEngine(self.cfg['grip_profile'], self.cfg['trigger_profile'], self.cfg['grip_gain'], self.cfg['trigger_gain'],
                                self.cfg.get('haptic_style', '游戏'), groove_gains(self.cfg))
-            ep_gain = 1.0; source_endpoint = False; pad_session_check = 0.0; game_speaker_active = False; pad_probe_busy = False; fg_since = time.monotonic(); last_game_trig = (None, None); trig_released = False
-            real_probe = RealPadProbe()
-            virtual_until = 0.0
+            ep_gain = 1.0; source_endpoint = False; pad_session_check = 0.0; game_speaker_active = False; pad_probe_busy = False; last_game_trig = (None, None); trig_released = False
+            feedback = WWFeedback(time.monotonic())
             pad_gain = 1.0
-            direct_logged = False
             def _probe_pad_speaker(exe_name):
                 nonlocal game_speaker_active, pad_probe_busy
                 try:
@@ -1350,7 +1388,7 @@ class Runner:
             spk_mode = SPEAKER_MODE_ALIAS.get(self.cfg.get('speaker_mode', DEFAULTS['speaker_mode']), self.cfg.get('speaker_mode', DEFAULTS['speaker_mode']))
             spk_eq = self.cfg.get('speaker_eq', '原味')
             spk = RawSpeaker() if spk_mode != '关闭' else None
-            speaker_mixer = TargetedSpeakerMixer()
+            speaker_mixer = CustomWavSpeaker(ROOT)
             combat_fx = WWCombatHaptics()
             combat_buttons = collections.deque(maxlen=64)
 
@@ -1641,9 +1679,8 @@ class Runner:
                         fg_pid = 0
                     new_session = make_fg_session(new_fg, fg_pid, foreground_full_path(hwnd) if new_fg == WW_EXE else '')
                     ww_identity_ok = new_session[2]
-                    if _reset_changed_session(fg_session, new_session, vpad if native else None, hid, speaker_mixer, stuck):
-                        fg_since = now
-                        virtual_until = 0.0
+                    if _reset_changed_session(fg_session, new_session, vpad if native else None, hid,
+                                              speaker_mixer, stuck, feedback, now):
                         reset_combat()
                         combat_live = False
                         spk_mix = 0.0
@@ -1737,12 +1774,12 @@ class Runner:
                     # 全部游戏声: the whole mix, even over a game's own pad-speaker sound.
                     # 特殊事件优先播放游戏原生扬声器声音。
                     # grips on 纯用游戏 + 特殊事件 = nothing of ours at all: no event tuning, no whole mix as a fallback
-                    if (spk_mode in ('特殊事件', '仅技能提示音') and not is_ww and not takeover and fg not in NOT_GAMES
+                    if (spk_mode == '特殊事件' and not is_ww and not takeover and fg not in NOT_GAMES
                             and now - pad_session_check >= 1.0 and not pad_probe_busy):
                         pad_probe_busy = True
                         pad_session_check = now
                         threading.Thread(target=_probe_pad_speaker, args=(fg,), daemon=True).start()
-                    if spk_mode not in ('特殊事件', '仅技能提示音'):
+                    if spk_mode != '特殊事件':
                         game_speaker_active = False
                     if self.proc is not None and self.proc.key and self.proc.key[0] == self.capture:
                         self.stats['source'] = f'{self.proc.name}（按进程截音）  2声道 48000Hz'
@@ -1770,8 +1807,7 @@ class Runner:
                         eng = HapticEngine(gprof, self.cfg['trigger_profile'], self.cfg['grip_gain'], self.cfg['trigger_gain'],
                                            self.cfg.get('haptic_style', '游戏'), groove_gains(self.cfg))
                         self.stats['profile'] = prof['name'] if prof else ''
-                    targeted = (spk_mode in ('特殊事件', '仅技能提示音') and
-                                (self.cfg.get('ww_speaker_chime', True) or self.cfg.get('ww_speaker_voice', True)))
+                    targeted = spk_mode == '特殊事件'
                     skills = bool(self.cfg.get('ww_vision', True) and (fx is not None or targeted))
                     observe_ww = skills or hints or self.cfg.get('ww_combat_detection') or (native and self.cfg.get('scene', '游戏') == '游戏')
                     skill_icons = self.cfg.get('ww_skill_icons', True)
@@ -1828,10 +1864,7 @@ class Runner:
                                 self.stats['ww'] = ({}, 0, reason, dict(bound=False, degraded_reason=reason))
                                 self.log('画面识别不可用：' + reason)
                 press = hid.poll_input(observe_input if not takeover else None)
-                ww_direct_pad_audio = real_probe.update(now, real_out if native and fg == WW_EXE and ww_identity_ok else None)
-                if ww_direct_pad_audio and not direct_logged and FUSION_ALIAS.get(fusion, fusion) != '纯用游戏':
-                    self.log('检测到鸣潮 4.0 原生音频触感正在直连真手柄，已自动柔和避让声音触感层防止叠加发闷')
-                    direct_logged = True
+                ww_direct_pad_audio = feedback.probe.update(now, real_out if native and fg == WW_EXE and ww_identity_ok else None)
                 self.stats['battery'] = hid.battery
                 new_mech_mode = mech_context() if vision is not None else 'other'
                 if new_mech_mode != mech_mode:
@@ -1927,8 +1960,7 @@ class Runner:
                                 self.stats['fx_last'] = name
                                 if name in LightHint.COLORS and self.cfg.get('ww_lightbar_hint'):
                                     light.begin(name, now, last_color, light.game_until(vpad))
-                            if (spk_mode in ('特殊事件', '仅技能提示音')
-                                    and self.cfg.get('ww_speaker_chime', True)
+                            if (spk_mode == '特殊事件'
                                     and ev[1] in ('mech_enter', 'mech_flight', 'mech_overclock')):
                                 speaker_mixer.trigger_cue(ev[1], now)
                             continue
@@ -1972,7 +2004,7 @@ class Runner:
                     else:
                         fx.set_state_trigger('L', None)
                         fx.set_state_trigger('R', None)
-                pure = FUSION_ALIAS.get(fusion, fusion) == '纯用游戏' and spk_mode in ('特殊事件', '仅技能提示音')
+                pure = FUSION_ALIAS.get(fusion, fusion) == '纯用游戏' and spk_mode == '特殊事件'
                 pad_tap = self.pad_tap
                 fix_log_at = _poll_endpoint(endpoint_guard, now, real_out, pad_tap,
                                             self.cfg.get('auto_unmute_pad', True), self.stats, self.log, fix_log_at)
@@ -1980,10 +2012,10 @@ class Runner:
                 if spk_eff != last_spk_eff:
                     last_spk_eff = spk_eff
                     spk_fade_in = True
-                    if spk_eff not in ('特殊事件', '技能提示音'):
+                    if spk_eff != '特殊事件':
                         speaker_mixer.reset()
-                allow_voice_window = _voice_window_allowed(vision, now, verified_ww, riding_bike)
-                if not allow_voice_window or spk_eff not in ('特殊事件', '技能提示音'):
+                allow_event_playback = _event_playback_allowed(vision, now, verified_ww, riding_bike)
+                if not allow_event_playback or spk_eff != '特殊事件':
                     speaker_mixer.reset()
                 self.stats['spk_eff'] = spk_eff
                 if spk is None or spk_eff == '游戏原生':
@@ -1999,6 +2031,7 @@ class Runner:
                         need_spk_assert = True
                 last_spk_cfg = spk_cfg_now
                 if cur_hid_reopens != hid_reopens:
+                    feedback.clear_activity(now)
                     # 重连后手柄没有已确认的扳机状态：清空旧原生反馈并下发中性 OFF。
                     last_trig = (-1, -1)
                     last_static = (None, None)
@@ -2070,8 +2103,6 @@ class Runner:
                             rleft, rright = stuck.motors(rleft, rright, now, stamp=mstamp)
                         large, small = rleft / 255, rright / 255
                         nl, nr = vpad.wave.pull(HOP)                  # game's own voice-coil waveform
-                        if fg == WW_EXE and ww_identity_ok and (np.any(nl) or np.any(nr)):
-                            virtual_until = now + 1.5
                         if guard_game is not None and stuck.wave(
                                 nl, nr, fx.last_event if fx is not None else 0.0, time.monotonic()):
                             nl = _z_hop32; nr = _z_hop32
@@ -2147,17 +2178,10 @@ class Runner:
                             sp = (gsp * vol * spk_gain * NATIVE_SPK_BASE).astype(np.float32) if gsp is not None else None
                             if sp is not None:
                                 spk_source = 'native'
-                        elif spk_eff in ('特殊事件', '技能提示音'):
-                            cue_voice = _step_targeted_speaker(
-                                speaker_mixer, spk_l, spk_r, _z_hop32, voice_source_ok,
-                                enable_chime=bool(self.cfg.get('ww_speaker_chime', True)),
-                                enable_voice=(spk_eff == '特殊事件' and bool(self.cfg.get('ww_speaker_voice', True))
-                                              and fg == WW_EXE and ww_identity_ok and allow_voice_window),
-                                now=now,
-                            )
-                            if cue_voice is not None:
-                                sp = (cue_voice * vol * min(spk_gain, 2.5)).astype(np.float32)
-                                spk_source = 'voice' if speaker_mixer.voice.speaking else 'cue'
+                        elif spk_eff == '特殊事件':
+                            sp = _step_targeted_speaker(speaker_mixer, vol)
+                            if sp is not None:
+                                spk_source = 'cue'
                         if not voice_source_ok or spk_eff != '特殊事件':
                             spk_mix = 0.0
                         ev_on = voice_source_ok and fx is not None and fx.speaker_on() and spk_eff == '特殊事件'
@@ -2176,7 +2200,7 @@ class Runner:
                     if spk is None or spk_eff == '游戏原生':
                         speaker_music.gain = 1.0
                     if sp is not None:
-                        if spk_eff != '游戏原生' and (suppress_speaker or speaker_music.gain != 1.0):
+                        if spk_source != 'cue' and spk_eff != '游戏原生' and (suppress_speaker or speaker_music.gain != 1.0):
                             sp = speaker_music.apply(sp, music_level if suppress_speaker else 1.0)
                         if spk_fade_in:
                             k_fade = min(144, len(sp))
@@ -2199,8 +2223,6 @@ class Runner:
                     gpk_l = max(gpk_l, float(np.max(np.abs(wl)))); gpk_r = max(gpk_r, float(np.max(np.abs(wr))))
                 if len(pend_l) > 4 * HOP:          # never build up latency
                     pend_l, pend_r = pend_l[-HOP:], pend_r[-HOP:]
-                self.stats['ww_native_haptics'] = ('virtual' if now < virtual_until else
-                                                    'direct' if ww_direct_pad_audio else '')
                 for i in (0, 1):
                     trig_pressed[i] = press[i] >= (0.02 if trig_pressed[i] else 0.05)
                 press_gate = bool(self.cfg.get('trigger_press_gate', True))
@@ -2228,6 +2250,9 @@ class Runner:
 
                 trig_mode = self.cfg.get('trigger_mode', '自动')
                 game_l = game_r = None
+                native_ww = native and fg == WW_EXE and ww_identity_ok
+                route = feedback.update(now, vpad, pad_tap, ww_direct_pad_audio, self.log) if native_ww else ''
+                self.stats['ww_native_haptics'] = route
                 if native:
                     game_l, game_r, _ = vpad.triggers()
                     if guard_game is not None:
@@ -2242,7 +2267,7 @@ class Runner:
                     # a fresh command while this program has been in front for a while: a background game's
                     # latched effect must not be blamed on the browser in front
                     same_proc = not (self.proc and self.proc.name and self.proc.name.casefold() != fg.casefold())
-                    if (game_trig and (game_l, game_r) != last_game_trig and time.monotonic() - fg_since > 3.0
+                    if (game_trig and (game_l, game_r) != last_game_trig and time.monotonic() - feedback.fg_since > 3.0
                             and same_proc and self.caps.note(fg, 'trigger') and trig_mode == '自动'):
                         self.log(f'检测到 {fg} 自己在用自适应扳机，自动模式下暂停声音随动扳机')
                     last_game_trig = (game_l, game_r)
@@ -2292,7 +2317,12 @@ class Runner:
                             new_bypass += tuple(side for side, disabled in zip(mapping.trigger_effects('L', 'R'), side_off)
                                                 if side and disabled and gates[side] is None and side not in new_bypass)
                     transition_gate_state(vpad, gates, gate_bypass, new_bypass, set_gate_bypass)
-                    hid.set_triggers(*effects)
+                    refresh = trigger_refresh_interval(native_ww, route == 'direct', route == 'virtual',
+                                                       now - feedback.fg_since, effects)
+                    if refresh is None:
+                        hid.set_triggers(*effects)
+                    else:
+                        hid.set_triggers(*effects, refresh_interval=refresh)
                     last_trig = (-1, -1); amp = None
                 elif trig_mode == '纯用游戏':
                     # no game commands reach us here; in overlay mode the game writes to the pad itself, so stay off it

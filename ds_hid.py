@@ -385,13 +385,18 @@ class DualSenseHID:
                         on_report(r)
         return self.l2 / 255, self.r2 / 255
 
-    def set_triggers(self, left_effect, right_effect, min_interval=0.016, force=False):
+    def set_triggers(self, left_effect, right_effect, min_interval=0.016, force=False, refresh_interval=None):
         with self.lock:
             now = time.monotonic()
             if self.recovering.is_set():
                 return False
-            if not force and ((left_effect, right_effect) == self.last or now - self.last_write < min_interval):
-                return False
+            if not force:
+                elapsed = now - self.last_write
+                if (left_effect, right_effect) == self.last:
+                    if not (refresh_interval and refresh_interval > 0 and elapsed >= refresh_interval):
+                        return False
+                elif elapsed < min_interval:
+                    return False
             report = output_report(right=right_effect, left=left_effect)
             try:
                 self._write(report)

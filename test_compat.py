@@ -768,14 +768,14 @@ def test_speaker_route_recovers_after_native_audio_goes_quiet():
     from haptic_dsp import SPEAKER_MODES
     from ps5_haptics_app import NATIVE_SPK_BASE, speaker_route
 
-    assert SPEAKER_MODES == ('关闭', '仅技能提示音', '特殊事件', '全部游戏声')
+    assert SPEAKER_MODES == ('关闭', '特殊事件', '全部游戏声')
     assert NATIVE_SPK_BASE == 1.0
     assert speaker_route('关闭', False, True, True) == '关闭'
     assert speaker_route('全部游戏声', True, True, True) == '全部游戏声'
     assert speaker_route('仅技能提示音', False, True, False) == '游戏原生'
     assert speaker_route('仅技能提示音', False, False, True) == '游戏接管'
     assert speaker_route('仅技能提示音', True, False, False) == '静默'
-    assert speaker_route('仅技能提示音', False, False, False) == '技能提示音'
+    assert speaker_route('仅技能提示音', False, False, False) == '特殊事件'
     assert speaker_route('特殊事件', False, True, False) == '游戏原生'
     assert speaker_route('特殊事件', False, False, False) == '特殊事件'
     assert speaker_route('特殊事件', False, False, True) == '游戏接管'
@@ -2192,7 +2192,7 @@ def test_v240_vision_contract():
     import selfcheck
     import ui_scifi as ui
 
-    assert about.VERSION == '2.7.0'
+    assert about.VERSION == '2.7.1'
     defaults = dict(ww_capture_backend='auto', ww_hdr_mode='auto', ww_hdr_ui_nits=0,
                     ww_window_guard=True, ww_menu_guard=True, ww_renodx_auto=True,
                     ww_hdr_drop_recovery=True, ww_concerto_fx=True, ww_boss_fx=True,
@@ -2326,14 +2326,14 @@ def test_v250_i18n_and_mech_contract():
         cjk = re.compile(r'[\u4e00-\u9fff]')
         for lang in ('zh', 'zh-TW', 'en', 'ja', 'ko'):
             i18n.set_lang(lang)
-            spk_label = i18n.tr('游戏未使用手柄扬声器，已切换全部游戏声')
+            spk_label = i18n.tr('未收到虚拟手柄回执（已启用非空扳机保活）')
             rendered = i18n.tr(f"{spk_label}  ·  电平 {'▮' * 4:<12} 0.35  ·  延迟 12 ms  ·  断流 0")
             assert 'Game没用' not in rendered
             if lang == 'en':
                 assert not cjk.search(rendered), rendered
             elif lang == 'zh-TW':
                 assert '戰鬥' == i18n.tr('战斗')
-                assert '遊戲未使用控制器喇叭' in rendered
+                assert '未收到虛擬控制器回應' in rendered
     finally:
         i18n.set_lang(original)
     # 隧铠事件规则与灯条色。

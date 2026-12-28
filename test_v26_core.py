@@ -184,7 +184,7 @@ class TestAtomicConfigAndSanitize(unittest.TestCase):
         # 合法范围裁剪、mode='Xbox' 保留与别名归一化
         self.assertEqual(cleaned['mode'], 'Xbox')
         self.assertEqual(cleaned['speaker_volume'], 1.0)
-        self.assertEqual(cleaned['speaker_mode'], '仅技能提示音')
+        self.assertEqual(cleaned['speaker_mode'], '特殊事件')
         # 好键与未知键必须保留
         self.assertIs(cleaned['ww_mech_fx'], False)
         self.assertEqual(cleaned['unknown_plugin_key'], {'keep': 123})
@@ -305,30 +305,10 @@ class TestSessionIsolation(unittest.TestCase):
                  (False, ww, 'a.exe', True, 42, 42), (False, ww, ww, False, 42, 42),
                  (False, ww, ww, True, 43, 42), (False, ww, ww, True, 0, 42),
                  (False, ww, ww, True, 42, 0))
-        zero = np.zeros(app.HOP, dtype=np.float32)
-        signal = (0.24 * np.sin(np.arange(app.HOP) * 2 * np.pi * 1000 / app.RATE)).astype(np.float32)
-        def mixer():
-            det = Mock(); det.feed.return_value = 0.95
-            return app.TargetedSpeakerMixer(detector=det)
         for args in cases:
             with self.subTest(source=args):
-                trusted = app.is_verified_ww_audio_source(*args)
-                self.assertFalse(trusted)
-                m = mixer()
-                for i in range(12):
-                    if i == 6:
-                        m.trigger_cast('liberation', now=0.06)
-                    pcm = app._step_targeted_speaker(m, signal, signal, zero, trusted, False, True, i * .01)
-                    self.assertIsNone(pcm)
-                self.assertFalse(np.any(m.voice._preroll))
-                m.trigger_cue('liberation_ready', now=.13)
-                self.assertTrue(np.any(app._step_targeted_speaker(m, signal, signal, zero, trusted, True, True, .13)))
-        trusted = app.is_verified_ww_audio_source(False, ww, ww, True, 42, 42)
-        self.assertTrue(trusted)
-        m = mixer(); m.trigger_cast('liberation', now=0)
-        samples = [app._step_targeted_speaker(m, signal, signal, zero, trusted, False, True, i * .01)
-                   for i in range(8)]
-        self.assertTrue(any(pcm is not None and np.any(pcm) for pcm in samples))
+                self.assertFalse(app.is_verified_ww_audio_source(*args))
+        self.assertTrue(app.is_verified_ww_audio_source(False, ww, ww, True, 42, 42))
 
 
 if __name__ == '__main__':

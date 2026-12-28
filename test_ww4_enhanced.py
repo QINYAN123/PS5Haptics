@@ -2,8 +2,9 @@
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -13,7 +14,7 @@ import pad_speaker
 import ps5_haptics_app as app
 import ui_scifi as ui
 import updater
-from ds_hid import effect_feedback, effect_off, effect_vibration, effect_zones
+from ds_hid import DualSenseHID, effect_feedback, effect_off, effect_vibration, effect_zones
 from event_fx import EventFX
 from pad_input import ButtonMap
 from ww_bike import BoostResistance, DIVE_EFFECT
@@ -192,6 +193,121 @@ class Triggers(unittest.TestCase):
         self.assertEqual(current_bypass, ('R',))
 
 
+class NativeFeedback(unittest.TestCase):
+    def setUp(self):
+        self.pad = VirtualDualSense()
+        self.tap = pad_speaker.PadSpeakerTap('', Mock(), None)
+        self.state = app.WWFeedback(100.)
+        self.log = Mock()
+
+    def report(self, at, kind=1, **fields):
+        payload = bytearray(30 if kind == 1 else 40)
+        for index, value in fields.items():
+            payload[int(index[1:])] = value
+        with patch('xds.time.monotonic', return_value=at):
+            self.pad._on_raw(bytes([kind, len(payload), 0]) + payload)
+
+    def check(self, now, expected, direct=False):
+        route = self.state.update(now, self.pad, self.tap, direct, self.log)
+        self.assertEqual(route, expected)
+        def refresh(effects):
+            return app.trigger_refresh_interval(True, route == 'direct', route == 'virtual',
+                                                now - self.state.fg_since, effects)
+        self.assertIsNone(refresh((OFF, OFF)))
+        for effects in ((GAME, OFF), (OFF, GAME)):
+            self.assertEqual(refresh(effects), .25 if expected in ('direct', 'no_virtual') else None)
+
+    def test_only_motors_lights_or_trigger_report_expires_even_when_latched(self):
+        for fields in (dict(b0=1, b2=90), dict(b4=4, b3=100), dict(b1=4, b27=42),
+                       dict(b0=4, b5=33), dict(b0=8, b16=33)):
+            with self.subTest(fields=fields):
+                self.pad.invalidate_feedback()
+                self.state.reset(100.)
+                self.log.reset_mock()
+                self.report(101., **fields)
+                self.check(106., 'virtual')
+                self.check(115.99, 'virtual')
+                self.log.assert_not_called()
+                self.check(116., 'no_virtual')
+                self.check(117., 'direct', True)
+
+    def test_only_virtual_speaker_or_actual_tap_audio(self):
+        self.report(103., 3, b36=200)
+        self.check(106., 'virtual')
+        self.tap.last_sound = 117.
+        self.check(119., 'virtual')
+        self.check(131., 'virtual')
+        self.log.assert_not_called()
+        self.check(132., 'no_virtual')
+
+    def test_virtual_reports_suppress_repeated_hid_writes(self):
+        hid = DualSenseHID.__new__(DualSenseHID)
+        hid.lock, hid.recovering, hid._write = threading.Lock(), threading.Event(), Mock()
+        hid.last, hid.last_write = (GAME, OFF), 100.
+        self.report(101., b0=1, b3=50)
+        for now, direct in ((106., False), (116., False), (117., True), (117.249, True), (117.25, True)):
+            if now == 116.:
+                self.tap.last_sound = 114.
+            route = self.state.update(now, self.pad, self.tap, direct, self.log)
+            interval = app.trigger_refresh_interval(True, route == 'direct', route == 'virtual',
+                                                    now - self.state.fg_since, (GAME, OFF))
+            with patch('ds_hid.time.monotonic', return_value=now):
+                hid.set_triggers(GAME, OFF, refresh_interval=interval)
+            self.assertEqual(hid._write.call_count, int(now >= 117.) + int(now >= 117.25))
+
+    def test_direct_overrides_history_but_not_live_wave(self):
+        self.report(101., b0=1, b3=50)
+        self.check(101., 'virtual')
+        self.check(101.1, 'direct', True)
+        self.report(102., 3, b4=1)
+        self.check(103.49, 'virtual', True)
+        self.report(103.5, 3)
+        self.check(103.5, 'direct', True)
+        self.check(104., 'virtual')
+        self.check(117., 'no_virtual')
+        self.check(118., 'direct', True)
+        self.assertEqual(sum('警告' in call.args[0] for call in self.log.call_args_list), 1)
+        self.assertIn('直连真手柄', self.log.call_args_list[0].args[0])
+
+    def test_no_virtual_boundary_and_recovery(self):
+        self.report(99.9, b0=1)
+        self.tap.last_sound = 99.9
+        self.report(104., 3)
+        self.report(105.)
+        self.check(105., '')
+        self.log.assert_not_called()
+        self.check(105.01, 'no_virtual')
+        self.report(106., b1=4)
+        self.check(106., 'virtual')
+        self.check(122., 'no_virtual')
+        self.log.assert_called_once()
+        for text in ('5 秒', '虚拟手柄回执', '非空扳机保活', '重启游戏'):
+            self.assertIn(text, self.log.call_args.args[0])
+
+    def test_restart_resets_probe_timestamps_and_both_messages(self):
+        before = app.make_fg_session(app.WW_EXE, 42)
+        after = app.make_fg_session(app.WW_EXE, 43)
+        self.check(106., 'no_virtual')
+        self.check(107., 'direct', True)
+        self.state.probe.direct = True
+        self.tap.last_sound = 108.
+        self.report(108., 3, b4=2)
+        self.check(108., 'virtual', True)
+        def change(target):
+            return app._reset_changed_session(before, target, self.pad, Mock(), Mock(), Mock(), self.state, 109.)
+        self.assertFalse(change(before))
+        self.assertTrue(self.state.direct_logged and self.state.no_virtual_logged)
+        self.assertTrue(change(after))
+        self.assertFalse(self.state.probe.direct or self.state.direct_logged or self.state.no_virtual_logged)
+        self.assertEqual((self.state.last_virtual_at, self.state.virtual_until), (0., 0.))
+        self.check(109., '')
+        self.check(109.1, 'direct', True)
+        self.state.clear_activity(110.)
+        self.check(110., 'direct', True)
+        self.check(116., 'no_virtual')
+        self.assertEqual(self.log.call_count, 4)
+
+
 class Audio(unittest.TestCase):
     def test_sessions_and_com(self):
         class FakeDev:
@@ -287,12 +403,12 @@ class Audio(unittest.TestCase):
 
 class ConfigAndUI(unittest.TestCase):
     def test_defaults(self):
-        self.assertEqual(app.DEFAULTS['ww_defaults_ver'], 4)
-        for key in (*app.WW_ENHANCEMENTS, *app.WW_V250_ENHANCEMENTS, 'ww_enabled', 'ww_vision', 'ww_fx', 'ww_click_gate',
+        self.assertEqual(app.DEFAULTS['ww_defaults_ver'], 5)
+        for key in (*app.WW_ENHANCEMENTS, 'ww_mech_fx', 'ww_enabled', 'ww_vision', 'ww_fx', 'ww_click_gate',
                     'ww_bike_swap', 'ww_bike_audio', 'ww_window_guard', 'ww_menu_guard',
                     'ww_renodx_auto', 'ww_hdr_drop_recovery'):
             self.assertIs(app.DEFAULTS[key], True)
-        for key in ('ww_skill_shadow', 'record_native', 'input_edge_trace', 'speaker_suppress_music'):
+        for key in ('ww_speaker_chime', 'ww_speaker_voice', 'ww_skill_shadow', 'record_native', 'input_edge_trace', 'speaker_suppress_music'):
             self.assertIs(app.DEFAULTS[key], False)
 
     def test_migrate_once(self):
@@ -303,9 +419,9 @@ class ConfigAndUI(unittest.TestCase):
             path.write_text(json.dumps(old), 'utf-8')
             cfg = app.load_config(path)
             self.assertTrue(all(cfg[k] for k in app.WW_ENHANCEMENTS))
-            self.assertTrue(all(cfg[k] for k in app.WW_V250_ENHANCEMENTS))
+            self.assertTrue(cfg['ww_mech_fx'] and not cfg['ww_speaker_voice'] and not cfg['ww_speaker_chime'])
             saved = json.loads(path.read_text('utf-8'))
-            self.assertEqual(saved['ww_defaults_ver'], 4)
+            self.assertEqual(saved['ww_defaults_ver'], 5)
             self.assertEqual(saved['custom'], 42)
             self.assertFalse(set(saved) & {'pbz_fx', 'pbz_log_dir'})
             saved['ww_lightbar_hint'] = False
@@ -317,9 +433,9 @@ class ConfigAndUI(unittest.TestCase):
             # 从 v2 升至 v3：保留用户对 v2 项的关闭，仅默认开启 v3 新增 3 项。
             v2_cfg = dict(saved, ww_defaults_ver=2, ww_lightbar_hint=False, ww_mech_fx=False)
             migrated_v2 = app.migrate_config(v2_cfg)
-            self.assertEqual(migrated_v2['ww_defaults_ver'], 4)
+            self.assertEqual(migrated_v2['ww_defaults_ver'], 5)
             self.assertFalse(migrated_v2['ww_lightbar_hint'])
-            self.assertTrue(all(migrated_v2[k] for k in app.WW_V250_ENHANCEMENTS))
+            self.assertTrue(migrated_v2['ww_mech_fx'] and not migrated_v2['ww_speaker_voice'] and not migrated_v2['ww_speaker_chime'])
             saved['ww_defaults_ver'] = 1
             self.assertTrue(app.migrate_config(saved)['ww_lightbar_hint'])
             # bool 是 int 子类，True/False 不能被误认为已迁移版本
@@ -327,9 +443,9 @@ class ConfigAndUI(unittest.TestCase):
                 bool_cfg = dict.fromkeys(app.WW_ENHANCEMENTS, False)
                 bool_cfg['ww_defaults_ver'] = bad_ver
                 migrated = app.migrate_config(bool_cfg)
-                self.assertEqual(migrated['ww_defaults_ver'], 4)
+                self.assertEqual(migrated['ww_defaults_ver'], 5)
                 self.assertTrue(all(migrated[k] for k in app.WW_ENHANCEMENTS))
-                self.assertTrue(all(migrated[k] for k in app.WW_V250_ENHANCEMENTS))
+                self.assertTrue(migrated['ww_mech_fx'] and not migrated['ww_speaker_voice'] and not migrated['ww_speaker_chime'])
 
     def test_notes(self):
         body = "\n## 更新亮点\n---\n### What's New\n\n- **原生扳机**协同\n1. 触感共存\n* 指南"
@@ -340,7 +456,7 @@ class ConfigAndUI(unittest.TestCase):
         self.assertEqual(updater.summarize_notes('# 标题\n***'), '')
 
     def test_release_and_languages(self):
-        self.assertEqual(about.VERSION, '2.7.0')
+        self.assertEqual(about.VERSION, '2.7.1')
         self.assertTrue(about.RELEASE_HIGHLIGHTS)
         keys = {row[0] for row in i18n.V240_TEXT}
         self.assertTrue({about.RELEASE_TITLE, *about.RELEASE_HIGHLIGHTS} <= keys)
@@ -362,8 +478,26 @@ class ConfigAndUI(unittest.TestCase):
             if lang == 'en':
                 self.assertNotIn('检查更新', kept)
             message = ui.ww_status_text(dict(ww_trig_source=('native', 'off'), ww_native_haptics='direct'))
-            self.assertIn(i18n.tr('4.0 原生触感共存'), message)
+            self.assertIn(i18n.tr('游戏直连真手柄（请重启游戏恢复完整透传）'), message)
+            self.assertNotIn(i18n.tr('4.0 原生触感共存'), message)
+            self.assertIn(i18n.tr('4.0 原生触感共存'), ui.ww_status_text(dict(ww_native_haptics='virtual')))
             self.assertIn(i18n.tr('4.0 原生扳机协同中'), message)
+
+    def test_speaker_and_no_feedback_text(self):
+        self.addCleanup(i18n.set_lang, i18n.LANG)
+        self.assertEqual(set(ui.SPEAKER_MODES), {'关闭', '特殊事件', '全部游戏声'})
+        for table in (i18n.T, i18n.VISION_TEXT, i18n.GLOSSARY):
+            for row in table:
+                self.assertNotRegex(row[0], '技能提示音|释放后台词|台词窗口')
+        for lang, _ in i18n.LANGS:
+            i18n.set_lang(lang)
+            status = i18n.tr('未收到虚拟手柄回执（已启用非空扳机保活）')
+            self.assertIn(status, ui.ww_status_text(dict(ww_native_haptics='no_virtual')))
+            if lang != 'zh':
+                self.assertNotIn('虚拟手柄', status)
+            help_text = i18n.tr('关闭：不输出。特殊事件：平时静音，游戏原生手柄声音优先；可在软件目录 sounds/ 放入自定义 .wav。全部游戏声：播放完整游戏声音。')
+            for mode in ui.SPEAKER_MODES:
+                self.assertIn(i18n.tr(mode), help_text)
 
     def test_guide(self):
         source = Path(ui.__file__).read_text('utf-8')

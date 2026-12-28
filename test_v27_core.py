@@ -9,7 +9,7 @@ import ps5_haptics_app as app
 from button_haptics import ControlTracker
 from ds_endpoint_guard import EndpointFixResult
 from event_fx import EventFX, LightHint
-from speaker_cue import CUE_PRESETS, TargetedSpeakerMixer
+from speaker_cue import EVENTS
 
 
 class Integration(unittest.TestCase):
@@ -18,7 +18,7 @@ class Integration(unittest.TestCase):
         cfg = dict.fromkeys(keys, False)
         cfg.update(ww_defaults_ver=3, ww_mech_fx=False)
         app.migrate_config(cfg)
-        self.assertEqual(cfg['ww_defaults_ver'], 4)
+        self.assertEqual(cfg['ww_defaults_ver'], 5)
         self.assertTrue(all(cfg[k] is True for k in keys))
         self.assertIs(cfg['ww_mech_fx'], False)
         cfg.update(dict.fromkeys(keys, False))
@@ -108,7 +108,7 @@ class Integration(unittest.TestCase):
 
     def test_verified_game_direct_session_is_not_proof_of_native_sound(self):
         tap = Mock()
-        for mode, quiet in [('特殊事件', '特殊事件'), ('仅技能提示音', '技能提示音')]:
+        for mode, quiet in [('特殊事件', '特殊事件'), ('仅技能提示音', '特殊事件')]:
             tap.sounding.return_value = False
             self.assertEqual(app._effective_speaker(mode, False, tap, True, False, app.WW_EXE, True), quiet)
             self.assertEqual(app._effective_speaker(mode, False, tap, False, False, 'other.exe', True), '游戏接管')
@@ -117,7 +117,7 @@ class Integration(unittest.TestCase):
             tap.sounding.assert_called_with(.7)
         self.assertEqual(app.GAME_PROFILES[app.WW_EXE]['rumble_scale'], 1.)
 
-    def test_audible_cues_and_verified_voice_window_mapping(self):
+    def test_custom_wav_event_mapping_no_voice_window(self):
         expected = {
             ('liberation', 'cast'): ('liberation_cast', 'liberation'),
             ('liberation', 'ready'): ('liberation_ready', None),
@@ -132,19 +132,11 @@ class Integration(unittest.TestCase):
         }
         for key, (cue, voice) in expected.items():
             with self.subTest(event=key):
-                self.assertIn(cue, CUE_PRESETS)
+                self.assertIn(cue, EVENTS)
                 m = Mock()
                 app._skill_speaker(m, key, 20., '特殊事件', {}, True)
                 m.trigger_cue.assert_called_once_with(cue, 20.)
-                if voice:
-                    m.trigger_cast.assert_called_once_with(voice, 20.)
-                else:
-                    m.trigger_cast.assert_not_called()
-                real = TargetedSpeakerMixer()
-                app._skill_speaker(real, key, 20., '仅技能提示音', {}, True)
-                self.assertFalse(real.voice.window_open)
-                wave = real.cue.render(app.HOP * 10)
-                self.assertGreater(np.max(np.abs(wave)), .05)
+                m.trigger_cast.assert_not_called()
                 muted = Mock()
                 app._skill_speaker(muted, key, 20., '特殊事件', {}, False)
                 self.assertEqual(muted.mock_calls, [])
