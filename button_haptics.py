@@ -5,7 +5,6 @@ pad). ButtonClicks mixes short decaying sine bursts into the 48 kHz coil output.
 Triggers use the analog value with hysteresis: their digital bit fires at the slightest pressure and chatters.
 """
 from collections import deque
-import math
 import time
 
 import numpy as np
@@ -28,6 +27,7 @@ OTHER_GRIP = 0.18      # a little of the click reaches the other hand through th
 MAX_VOICES = 8         # mashing buttons must not build up into a buzz
 TRIGGER_ON, TRIGGER_OFF = 150, 100     # of 255
 STICK_ON, STICK_OFF = 0.85, 0.6        # radius
+STICK_ON_SQ, STICK_OFF_SQ = (127 * STICK_ON)**2, (127 * STICK_OFF)**2
 
 
 def _click(kind):
@@ -49,52 +49,62 @@ class ControlTracker:
         self.prev = None; self.events = deque(maxlen=64)
         self.named_events = deque(maxlen=64)
         self.trig = {'L': False, 'R': False}; self.stick = {'L': False, 'R': False}
+        self.combat_held = False
+        self._buttons = self._axes = self._triggers = None
 
     def update(self, r):
         if len(r) < 11:
             return
-        state = {name: bool(r[b] & mask) for name, (b, mask, _s, _k) in BUTTONS.items()}
-        hat = r[8] & 0x0F
-        state['dpad'] = hat if hat < 8 else None
-        fingers = (not r[33] & 0x80, not r[37] & 0x80) if len(r) >= 38 else (False, False)
-        state['fingers'] = fingers
-        prev, self.prev = self.prev, state
-        if prev is None:                # whatever is held when the app starts is not a press
-            self._levels(r, False)
+        inactive1, inactive2 = (r[33] & 0x80, r[37] & 0x80) if len(r) >= 38 else (0x80, 0x80)
+        buttons = (r[8], r[9], r[10], inactive1, inactive2)
+        axes = (r[1], r[2], r[3], r[4])
+        triggers = (r[5], r[6])
+        if buttons == self._buttons and triggers == self._triggers and axes == self._axes:
             return
-        for name, (_b, _m, side, kind) in BUTTONS.items():
-            if state[name] != prev[name]:
-                if name in ('square', 'cross', 'circle', 'triangle', 'L1', 'R1'):
-                    stamp = time.monotonic()
-                    self.named_events.append((name, state[name], stamp))
-                    if state[name]:
+        prev = self.prev
+        if buttons != self._buttons:
+            self._buttons = buttons
+            state = {name: bool(r[b] & mask) for name, (b, mask, _s, _k) in BUTTONS.items()}
+            hat = r[8] & 0x0F
+            state['dpad'] = hat if hat < 8 else None
+            state['fingers'] = (not inactive1, not inactive2)
+            self.prev = state
+            if prev is not None:
+                for name, (_b, _m, side, kind) in BUTTONS.items():
+                    if state[name] != prev[name]:
+                        if name in ('square', 'cross', 'circle', 'triangle', 'L1', 'R1'):
+                            stamp = time.monotonic()
+                            self.named_events.append((name, state[name], stamp))
+                            self.last_action = stamp
+                        self.events.append(('button', side, kind, state[name]))
+                if state['dpad'] != prev['dpad']:
+                    self.events.append(('button', 'L', 'dpad', state['dpad'] is not None))
+                for now, before in zip(state['fingers'], prev['fingers']):
+                    if now and not before:
+                        self.events.append(('touch', 'both', 'small', True))
+        # 首包只记状态，不补发已经按住的按键；数字扳机位不参与战斗保持。
+        if triggers != self._triggers:
+            self._triggers = triggers
+            for side, v in zip(('L', 'R'), triggers):
+                on = v >= TRIGGER_ON if not self.trig[side] else v > TRIGGER_OFF
+                if on != self.trig[side]:
+                    self.trig[side] = on
+                    if prev is not None:
+                        stamp = time.monotonic()
+                        self.named_events.append((side + '2', on, stamp))
                         self.last_action = stamp
-                self.events.append(('button', side, kind, state[name]))
-        if state['dpad'] != prev['dpad']:
-            self.events.append(('button', 'L', 'dpad', state['dpad'] is not None))
-        for now, before in zip(fingers, prev['fingers']):
-            if now and not before:
-                self.events.append(('touch', 'both', 'small', True))
-        self._levels(r, True)
-
-    def _levels(self, r, emit):
-        for side, v in (('L', r[5]), ('R', r[6])):
-            on = v >= TRIGGER_ON if not self.trig[side] else v > TRIGGER_OFF
-            if on != self.trig[side]:
-                self.trig[side] = on
-                if emit:
-                    stamp = time.monotonic()
-                    self.named_events.append((side + '2', on, stamp))
-                    if on:
-                        self.last_action = stamp
-                    self.events.append(('trigger', side, 'trigger', on))
-        for side, (x, y) in (('L', (r[1], r[2])), ('R', (r[3], r[4]))):
-            m = math.hypot((x - 128) / 127, (y - 128) / 127)
-            on = m >= STICK_ON if not self.stick[side] else m > STICK_OFF
-            if on != self.stick[side]:
-                self.stick[side] = on
-                if emit and on:          # only the push to the edge, not the return to centre
-                    self.events.append(('stick', side, 'stick', True))
+                        self.events.append(('trigger', side, 'trigger', on))
+        self.combat_held = bool(r[8] & 0xF0 or r[9] & 3 or self.trig['L'] or self.trig['R'])
+        if axes != self._axes:
+            self._axes = axes
+            for side, x, y in (('L', axes[0], axes[1]), ('R', axes[2], axes[3])):
+                x -= 128; y -= 128
+                radius2 = x*x + y*y
+                on = radius2 >= STICK_ON_SQ if not self.stick[side] else radius2 > STICK_OFF_SQ
+                if on != self.stick[side]:
+                    self.stick[side] = on
+                    if prev is not None and on:
+                        self.events.append(('stick', side, 'stick', True))
 
     def drain(self):
         return self._drain(self.events)

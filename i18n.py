@@ -11,6 +11,11 @@ LANG = 'zh'
 
 # zh, en, ja, ko
 V240_TEXT = [
+    ('战斗音圈恢复 · 切人/长按扳机预挂与性能优化', 'Combat Haptics Restore · Switch/Hold Pre-Arm & Performance', '戦闘振動の復旧・切替/長押しトリガー先行有効化と軽量化', '전투 진동 복구 · 교체/홀드 트리거 선행 활성화 및 성능 최적화'),
+    ('修复战斗中声音门限把软件音圈震动锁死的问题，与游戏原生震动完整叠加共存', 'Fixed the combat audio gate locking out software voice-coil haptics so they layer cleanly with native game haptics.', '戦闘中に音声ゲートがソフト振動を遮断する不具合を修正し、ゲーム純正振動と両立させました。', '전투 중 오디오 게이트가 소프트웨어 진동을 차단하던 문제를 수정해 게임 기본 진동과 자연스럽게 공존합니다.'),
+    ('新增手柄音频端点每声道自动修复与单声道告警，避免握把音圈声道静默丢失', 'Added per-channel controller endpoint repair and Windows mono-audio warnings to prevent silent loss of grip haptics.', 'コントローラー音声のチャンネル別修復とモノラル警告を追加し、グリップ振動の無音化を防ぎます。', '컨트롤러 오디오 채널별 자동 복구와 모노 오디오 경고를 추가해 그립 진동이 무음으로 사라지는 문제를 방지합니다.'),
+    ('切人瞬间双侧预挂声骸/大招自适应扳机，长按蓄力同步预判条件大招并防误触', 'Pre-arms both Echo and Liberation adaptive triggers on character switches and during charged attacks with menu/vehicle vetoes.', 'キャラ切替時に音骸と共鳴解放のトリガーを先行有効化し、長押し攻撃時も条件解放を先読み（誤作動防止付き）。', '캐릭터 교체 시 에코와 공명 해방 트리거를 선행 활성화하고, 차징 공격 중에도 조건부 해방을 선제 대응합니다.'),
+    ('重构 HUD 视觉、隧铠/OCR 热点与虚拟手柄缓冲通信，显著降低帧耗时与系统调用', 'Optimized HUD vision, mech/OCR hot paths, and buffered virtual-pad IPC to cut per-frame latency and syscalls.', 'HUD 認識・機甲/OCR のホットパスと仮想パッド通信を最適化し、処理時間とシステムコールを大幅削減。', 'HUD 비전, 기갑/OCR 핫패스와 가상 패드 버퍼 통신을 최적화해 프레임 지연과 시스템 호출을 크게 줄였습니다.'),
     ('扬声器精简与扳机保活热修', 'Speaker and adaptive trigger hotfix', 'スピーカーとトリガーの安定化', '스피커 및 트리거 안정화'),
     ('特殊事件优先播放原生手柄声音；未放自定义 WAV 时保持静音', 'Special events prefer native controller audio and stay silent without a custom WAV.', '特殊イベントは純正音を優先し、WAV がないときは無音です。', '특수 이벤트는 기본 컨트롤러 소리를 우선하며 사용자 WAV가 없으면 무음입니다.'),
     ('自定义 WAV 只受扬声器音量控制，不叠加游戏声音增益', 'Custom WAV files use only speaker volume, not game-audio gain.', 'カスタム WAV には音量のみを適用し、ゲーム音のゲインは適用しません。', '사용자 WAV에는 스피커 음량만 적용되며 게임 음원 게인은 적용되지 않습니다.'),
@@ -93,6 +98,7 @@ V240_TEXT = [
 ]
 
 T = V240_TEXT + [
+    ('手柄音频异常', 'Controller audio issue', 'コントローラーの音声に問題あり', '컨트롤러 오디오 이상'),
     # ---- states / short labels
     ('已开启', 'On', 'オン', '켜짐'),
     ('未开启', 'Off', 'オフ', '꺼짐'),

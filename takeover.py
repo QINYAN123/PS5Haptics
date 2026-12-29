@@ -466,6 +466,8 @@ def fuse(audio_l, audio_r, rum_l, rum_r, level, mode, duck_depth=0.5):
     """mode: 叠加 / 替换 (ours only) / 纯用游戏. When layering, the game rumble leads and audio
     haptics are ducked while it plays (native first)."""
     mode = FUSION_ALIAS.get(mode, mode)
+    if mode == '关闭':
+        return np.zeros_like(audio_l, dtype=np.float32), np.zeros_like(audio_r, dtype=np.float32)
     if mode == '纯用游戏':
         l, r = rum_l, rum_r
     elif mode == '替换':

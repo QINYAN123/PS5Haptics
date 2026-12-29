@@ -1,4 +1,7 @@
 """Wuthering Waves skill-state reader tests with synthetic skill-bar frames (SDR and HDR-like)."""
+import unittest
+from unittest.mock import Mock, patch
+
 import numpy as np
 from ww_vision import WWVision, ROIS, REF_W, REF_H
 from event_fx import EventFX, DEFAULT_CONFIG
@@ -909,6 +912,325 @@ def test_short_left_keeps_bike_and_disconnect_resets():
     assert elapsed < 3.5
 
 
+class TestVisualPrep(unittest.TestCase):
+    @staticmethod
+    def vision(ocr=False, bike=False):
+        cam = FakeCam()
+        cam.width, cam.height = 960, 540
+        v = WWVision(lambda: (0., 0.), camera=cam, ocr=ocr, bike=bike)
+        v._setup()
+        v.mech = None
+        return v
+
+    @staticmethod
+    def send(v, now, buttons, l2=0, r2=0):
+        report = bytearray(64)
+        report[5], report[6], report[8] = l2, r2, 8 | buttons << 4
+        with patch('ww_vision.time.monotonic', return_value=now):
+            v.notify_input(report)
+
+    def test_short_hold_and_vision_handoff(self):
+        for ready in (True, False):
+            with self.subTest(ready=ready):
+                v = self.vision()
+                v.final['liberation'].state = False
+                v.final['echo'].state = False
+                self.send(v, 9.95, 8)
+                self.send(v, 10., 9)  # 三角已按住，随后按方块。
+                self.assertFalse(v.states(10.17)['liberation'])
+                self.assertTrue(v.states(10.20)['liberation'])
+                self.assertFalse(v.states(10.20)['echo'])
+                self.send(v, 10.21, 8)
+                self.assertTrue(v.scan_wake.is_set())
+                frame = make_frame(v, dict.fromkeys(ROIS, ready))
+                for t in (10.21, 10.29):
+                    self.assertTrue(v.states(t)['liberation'])
+                    v.step(frame, t)
+                    self.assertTrue(v.states(t)['liberation'])
+                v.icons['liberation'].ready = ready
+                v.step(frame, 10.34)
+                self.assertTrue(v.states(10.34)['liberation'])
+                v.step(frame, 10.38)
+                self.assertIs(v.states(10.38)['liberation'], ready)
+                self.assertNotIn(('ww', 'liberation', 'cast'), v.poll())
+
+    def test_numeric_cooldown_survives_release_but_not_switch(self):
+        v = self.vision()
+        v.final['liberation'].state = False
+        v.cd['liberation'] = 6.
+        v.cd_last['liberation'] = (10., 6.)
+        self.send(v, 10., 1)
+        self.assertFalse(v.states(10.20)['liberation'])
+        self.send(v, 10.21, 0)
+        self.assertFalse(v.states(10.21)['liberation'])
+        v.step(make_frame(v, dict.fromkeys(ROIS, False)), 10.22)
+        self.assertFalse(v.states(10.23)['liberation'])
+        v.notify_hat(2, 10.24)
+        v._on_switch(2, 10.24, 10.24)
+        self.assertNotIn('liberation', v.cd_last)
+        self.assertIsNone(v.cd['liberation'])
+        self.assertTrue(v.states(10.25)['liberation'])
+
+    def test_cd_single_frame_miss_disconnect_and_wheel_never_false_arm(self):
+        ocr = Mock()
+        ocr.read_gray.return_value = ''
+        ocr.cooldown.return_value = None
+        v = self.vision(ocr)
+        v.final['liberation'].state = False
+        v.cd['liberation'] = 12.0
+        v.cd_last['liberation'] = (10.0, 12.0)
+        # 1) 超过 0.5s 且单帧 OCR 偶发漏读（cd=None）时，12s 冷却中松开方块不得翻成 True。
+        v.cd['liberation'] = None
+        self.send(v, 10.60, 1)
+        self.assertFalse(v.states(10.80)['liberation'])
+        self.send(v, 10.82, 0)
+        self.assertFalse(v.states(10.83)['liberation'])
+        v.step(make_frame(v, dict.fromkeys(ROIS, False)), 10.85)
+        self.assertFalse(v.states(10.86)['liberation'])
+
+        # 2) 按住左键/轮盘期间按住并松开方块，绝不写入 liberation_rescan。
+        v.cd_last.clear()
+        v.liberation_rescan = None
+        v.notify_hat(6, 12.0)
+        self.send(v, 12.05, 1)
+        self.send(v, 12.30, 0)
+        self.assertIsNone(v.liberation_rescan)
+        v.notify_hat(8, 12.50)
+
+        # 3) 按住方块时手柄断连调用 reset_input_state + NEUTRAL_INPUT，绝不触发虚假 rescan。
+        v.liberation_rescan = None
+        self.send(v, 13.0, 1)
+        v.reset_input_state()
+        self.assertIsNone(v.basic_hold_started)
+        self.send(v, 13.25, 0)
+        self.assertIsNone(v.liberation_rescan)
+
+        # 4) 视觉已确认大招就绪（final.state == True）时，长按攻击绝不被陈旧 cd_last 反向压回 False。
+        v.final['liberation'].state = True
+        v.cd['liberation'] = None
+        v.cd_last['liberation'] = (14.0, 12.0)
+        self.send(v, 14.40, 1)
+        self.assertTrue(v.states(14.65)['liberation'])
+        self.send(v, 14.70, 0)
+        self.assertTrue(v.states(14.71)['liberation'])
+
+    def test_missing_first_badges_retry_on_second_new_frame(self):
+        for ready in (False, True):
+            with self.subTest(ready=ready):
+                ocr = Mock()
+                ocr.cooldown.return_value = None
+                v = self.vision(ocr)
+                v.pad = {'echo': 1740, 'liberation': 1950}
+                v._seen_pad = True
+                v.context_seen = v.pad_time = 10.
+                v._on_switch(0, 10., 10.)
+                labels = ['', '', '', '']
+                v._read_badge = lambda frame, i: labels[i]
+                v._read_extra_skills = Mock()
+                frame = make_frame(v, dict.fromkeys(ROIS, ready))
+                with (
+                    patch('ww_vision.gamepad_score', return_value=None),
+                    patch('ww_vision.icon_lit', return_value=ready),
+                    patch.object(v, '_pad_update', wraps=v._pad_update) as scan,
+                ):
+                    v.step(frame, 10.13, 1)
+                    v.step(frame, 10.16, 2)
+                    self.assertEqual(scan.call_count, 1)
+                    self.assertIsNone(v.final['liberation'].state)
+                    self.assertTrue(v.states(10.16)['liberation'])
+                    labels[:] = ['', '', 'L2', 'R2']
+                    v.step(frame, 10.20, 3)
+                    self.assertEqual(scan.call_count, 2)
+                    self.assertGreater(v.lib_badges_until, 10.20)
+                    v.step(frame, 10.24, 4)
+                    self.assertIs(v.states(10.24)['liberation'], ready)
+                    self.assertNotIn(('ww', 'liberation', 'cast'), v.poll())
+
+    def test_left_hat_and_vetoes(self):
+        from ww_scene import Scene
+        from ww_vision import HOLD_S
+        v = self.vision()
+        v.final['echo'].state = False
+        v.final['liberation'].state = False
+        v.context_seen = 10.
+        v.notify_hat(6, 10.)
+        self.assertFalse(v.states(10.05)['echo'])
+        self.assertFalse(v.states(10.05)['liberation'])
+        v._seen_pad = True
+        self.assertTrue(v.states(10.05)['echo'])
+        self.assertTrue(v.states(10.05)['liberation'])
+        self.assertFalse(any(v.states(10. + HOLD_S + .001).values()))
+        v.notify_hat(8, 10.5)
+        self.assertIsNone(v.switch_request)
+        for attr, value in (('blank_frame', True), ('after_bike', True), ('_last_bike_mode', 'boost'),
+                            ('_last_mech_mode', 'ground'), ('visual_menu', True),
+                            ('_menu_badge_suppressed', True), ('scene', Scene.ULT_FREEZE)):
+            with self.subTest(attr=attr):
+                old = getattr(v, attr)
+                v.basic_hold_started = 10.
+                v.notify_hat(6, 10.2)
+                setattr(v, attr, value)
+                self.assertFalse(any(v.states(10.23).values()))
+                setattr(v, attr, old)
+                v.notify_hat(8, 10.6)
+        v.basic_hold_started = None
+        v.context_seen = 11.
+        v.notify_hat(6, 11.)
+        self.assertTrue(v.states(11.05)['echo'])
+        self.assertTrue(v.states(11.05)['liberation'])
+        v.notify_hat(8, 11.1)
+        self.assertTrue(v._switch_pending(11.11))
+
+    def test_switch_provisional_arms_both_echo_and_liberation_until_confirmed(self):
+        # 1) 切人后角标遮挡与 200ms 淡入过渡期间，声骸与大招都维持暂态就绪且不产假事件；
+        #    淡入结束后若确认未就绪则立刻落地 False，若角标一直缺失则超时自动回落 None。
+        ocr = Mock()
+        ocr.cooldown.return_value = None
+        v = self.vision(ocr)
+        v.pad = {'echo': 1740, 'liberation': 1950}
+        v._seen_pad = True
+        v.context_seen = v.pad_time = 10.0
+        v.final['echo'].state = False
+        v.final['liberation'].state = False
+        labels = ['', '', '', '']
+        v._read_badge = lambda frame, i: labels[i]
+        v._read_extra_skills = Mock()
+        frame = make_frame(v, dict.fromkeys(ROIS, False))
+        v.notify_hat(2, 10.0)
+        self.assertTrue(v.states(10.0)['echo'] and v.states(10.0)['liberation'])
+        with (
+            patch('ww_vision.gamepad_score', return_value=0.1),
+            patch('ww_vision.icon_lit', return_value=False),
+            patch('ww_vision.disc_stats', return_value=(0.0, 0.5)),
+        ):
+            v.step(frame, 10.0, 1)    # _on_switch: settle_until = 10.12
+            v.step(frame, 10.10, 2)   # settle 暂停期内不读技能，双侧保持就绪
+            self.assertTrue(v.states(10.10)['echo'] and v.states(10.10)['liberation'])
+            # 角标仍被特效遮挡时，echo 与 liberation 均保持 None（绝不发假 ready 或误关）
+            v.step(frame, 10.13, 3)
+            v.step(frame, 10.16, 4)
+            v.step(frame, 10.19, 5)
+            self.assertIsNone(v.final['echo'].state)
+            self.assertIsNone(v.final['liberation'].state)
+            self.assertTrue(v.states(10.19)['echo'] and v.states(10.19)['liberation'])
+            # 角标出现，但仍在 200ms 淡入期且无数字冷却：不提前判灭
+            labels[:] = ['', '', 'L2', 'R2']
+            v.step(frame, 10.195, 6)
+            self.assertIsNone(v.final['echo'].state)
+            self.assertIsNone(v.final['liberation'].state)
+            self.assertTrue(v.states(10.195)['echo'] and v.states(10.195)['liberation'])
+            # 超过 200ms 淡入期且连续 2 帧确认灰暗：双侧干脆释放为 False
+            v.step(frame, 10.21, 7)
+            v.step(frame, 10.24, 8)
+            self.assertIs(v.states(10.24)['echo'], False)
+            self.assertIs(v.states(10.24)['liberation'], False)
+        self.assertEqual(v.poll(), [])
+
+        # 2) 切人刚过 120ms settle，一旦 OCR 读出真实冷却数字，即使在 200ms 淡入窗内也立刻确认 False。
+        ocr2 = Mock()
+        ocr2.cooldown.return_value = 9.5
+        v2 = self.vision(ocr2)
+        v2.pad = {'echo': 1740, 'liberation': 1950}
+        v2._seen_pad = True
+        v2.context_seen = v2.pad_time = 20.0
+        v2._read_badge = lambda frame, i: ['', '', 'L2', 'R2'][i]
+        v2._read_extra_skills = Mock()
+        v2.notify_hat(0, 20.0)
+        with patch('ww_vision.icon_lit', return_value=False):
+            v2.step(frame, 20.0, 1)
+            v2.step(frame, 20.13, 2)
+            v2.step(frame, 20.16, 3)
+        self.assertIs(v2.states(20.16)['echo'], False)
+        self.assertIs(v2.states(20.16)['liberation'], False)
+        self.assertEqual(v2.poll(), [])
+
+        # 3) 断连 reset_input_state 清空挂起的切人暂态与 settle 窗。
+        v2.notify_hat(2, 25.0)
+        v2.step(frame, 25.0, 4)
+        self.assertTrue(v2.states(25.05)['echo'] and v2.states(25.05)['liberation'])
+        v2.reset_input_state()
+        self.assertIsNone(v2.states(25.06)['echo'])
+        self.assertIsNone(v2.states(25.06)['liberation'])
+
+        # 4) 角标持续缺失时，暂态窗口到期（>1.5s）后自动回落为 None，不会永久卡在 True。
+        v3 = self.vision(ocr)
+        v3.pad = {'echo': 1740, 'liberation': 1950}
+        v3._seen_pad = True
+        v3.context_seen = v3.pad_time = 30.0
+        v3._read_badge = lambda frame, i: ''
+        v3._read_extra_skills = Mock()
+        v3.notify_hat(2, 30.0)
+        v3.step(frame, 30.0, 1)
+        self.assertTrue(v3.states(30.20)['echo'] and v3.states(30.20)['liberation'])
+        self.assertIsNone(v3.states(31.60)['echo'])
+        self.assertIsNone(v3.states(31.60)['liberation'])
+
+    def test_vehicle_probe_cadence_and_full_speed_recovery(self):
+        v = self.vision(Mock(), bike=True)
+        v.mech = Mock()
+        v.mech.state = ('other', 0.)
+        v.mech.current.return_value = ('other', 0.)
+        v.mech.poll_events.return_value = []
+        v.bike = Mock()
+        v.bike.state = ('other', 0.)
+        v._read_skills = Mock()
+        v.pad = {'echo': 1740, 'liberation': 1950}
+        v._seen_pad = True
+        v.context_seen = v.pad_time = 10.
+        v.lib_badges_until = 11.25
+        frame = make_frame(v, dict.fromkeys(ROIS, True))
+        for i, t in enumerate((10., 10.05, 10.10, 10.15, 10.201)):
+            v.step(frame, t, i)
+        for detector in (v.mech, v.bike):
+            self.assertEqual(detector.update.call_count, 2)
+        v._badge_misses = 1
+        v.step(frame, 10.24, 5)
+        v.step(frame, 10.28, 6)
+        v._badge_misses = 0
+        v.burst_until = 11.
+        v.step(frame, 10.32, 7)
+        v.step(frame, 10.36, 8)
+        v.burst_until = -9.
+        v.mech.state = ('ground', 12.)  # 首帧命中，第二帧不能等下一轮低频探测。
+        v.step(frame, 10.40, 9)
+        for detector in (v.mech, v.bike):
+            self.assertEqual(detector.update.call_count, 7)
+
+    def test_split_hud_buffer_and_burst_capture(self):
+        from ww_scene import FrameContext, Scene
+        from ww_geometry import Rect
+        from ww_window import WindowSnapshot
+        r = Rect(0, 0, 960, 540)
+        w = WindowSnapshot(2, 3, r, r, 96, True, True, 5)
+        tracker, capture = Mock(), Mock()
+        tracker.poll.return_value = w
+        v = WWVision(lambda: (0., 0.), tracker=tracker, capture=capture, ocr=False,
+                     cfg=dict(ww_concerto_fx=True, ww_combat_detection=True))
+        v._setup(w)
+        v.window, v.blank_frame, v.scene = w, False, Scene.EXPLORE
+        seen, images = [], []
+        def grab(_w, boxes, t, wgc_hud):
+            fid = len(seen) + 1
+            seen.append(set(boxes))
+            tiles = {k: np.full((box.height, box.width, 3 if fid < 4 else 4), fid * 10, np.uint8)
+                     for k, box in wgc_hud.items() if k != 'forte' or fid != 3}
+            return FrameContext(fid, t, w.generation, w, False, 'wgc', tiles)
+        capture.grab.side_effect = grab
+        v.step = lambda image, t, fid: images.append((id(image), image.copy()))
+        v._detect = Mock()
+        v.burst_until = 2.
+        for t in (1., 1.1, 1.2, 2.1):
+            v._tick(t)
+        self.assertEqual(seen[:3], [{'hud'}] * 3)
+        self.assertTrue({'boss', 'enemy', 'concerto'} <= seen[3])
+        self.assertEqual([x[0] for x in images[:3]], [images[0][0]] * 3)
+        self.assertNotEqual(images[2][0], images[3][0])
+        x, y, fw, fh = v.forte_box
+        self.assertTrue(np.all(images[1][1][y:y+fh, x:x+fw] == 20))
+        self.assertFalse(np.any(images[2][1][y:y+fh, x:x+fw]))
+        self.assertEqual(images[3][1].shape[-1], 4)
+
+
 if __name__ == '__main__':
     test_phase_one_capture_and_stop()
     print('ok test_phase_one_capture_and_stop')
@@ -922,3 +1244,4 @@ if __name__ == '__main__':
     print('ok test_visual_forte_ignores_idle_and_hidden_hud')
     test_unforwarded_trigger_does_not_count_as_a_skill_press()
     print('ok test_unforwarded_trigger_does_not_count_as_a_skill_press')
+    unittest.main(argv=['test_ww_vision.py', 'TestVisualPrep'], verbosity=2)

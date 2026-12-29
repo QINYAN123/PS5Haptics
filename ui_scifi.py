@@ -780,6 +780,12 @@ def vision_status(ww):
     return '  ·  '.join(fields)
 
 
+def _speaker_info(text, level, stats):
+    if stats.get('pad_audio_warning') or stats.get('pad_audio_error'):
+        return text + '  ·  ' + tr('手柄音频异常'), AMBER
+    return text, CYAN if level > 0.02 else DIM
+
+
 def ww_status_text(stats):
     parts = [vision_status(stats.get('ww'))]
     ww = stats.get('ww')
@@ -3122,7 +3128,7 @@ def run_ui(cfg, runner_cls, save_cfg, test_fn, log_path=None):
                             f"  ·  延迟 {s.get('lag_ms', 0)} ms  ·  断流 {s.get('xruns', 0)}")
             else:
                 spk_text = '—'
-            info['扬声器'].set(spk_text, CYAN if spv > 0.02 else DIM)
+            info['扬声器'].set(*_speaker_info(spk_text, spv, s))
             scn = current.get('scene', '游戏') if run else V['scene'].get()
             gain_v = current.get('speaker_gain', 1.5) if run else SC('speaker_gain') / 100
             info['场景'].set(f"{scn}  ·  扬声器 {current.get('speaker_mode', '') if run else SC('speaker_mode')}"

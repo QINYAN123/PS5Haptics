@@ -41,9 +41,18 @@ def find_dll():
     raise FileNotFoundError('libVIIPER.dll not found next to VIIPERHost')
 
 
+_HEADER = struct.Struct('<cH')
+
+
 class Host:
+    _in_buf = None
+    _in_view = None
+
     def __init__(self, conn):
         self.conn = conn; self.send_lock = threading.Lock(); self.logs = []
+        self._in_buf = (C.c_uint8 * 33)()
+        self._in_view = memoryview(self._in_buf).cast('B')
+        self._hdr_pack = _HEADER.pack
         self.dll = C.CDLL(str(find_dll()))
         B = C.c_bool
         specs = [('NewUSBServerASBLoopback', [C.POINTER(USBServerConfig), C.POINTER(C.c_size_t), LOG_CB], B),
@@ -62,7 +71,7 @@ class Host:
 
     def send(self, kind, payload):
         with self.send_lock:
-            self.conn.sendall(kind + struct.pack('<H', len(payload)) + payload)
+            self.conn.sendall(self._hdr_pack(kind, len(payload)) + payload)
 
     def _on_log(self, level, msg):
         try:
@@ -91,7 +100,12 @@ class Host:
     def set_input(self, state):
         if len(state) != 33:
             raise ValueError('ASB 输入必须为 33 字节')
-        buf = (C.c_uint8 * 33).from_buffer_copy(state)
+        # 输入由主接收线程串行提交；回调线程只发送输出，不接触该缓冲。
+        buf = self._in_buf
+        if buf is None:
+            self._in_buf = buf = (C.c_uint8 * 33)()
+            self._in_view = memoryview(buf).cast('B')
+        self._in_view[:] = state
         if not self.dll.SetDualSenseASBInputState(self.dev, buf, 33):
             raise RuntimeError('VIIPER 拒绝 ASB 输入状态')
 
@@ -107,14 +121,27 @@ class Host:
                 self.dll.CloseUSBServer(self.server); self.server = C.c_size_t(0)
 
 
-def recv_exact(conn, n):
-    b = b''
-    while len(b) < n:
-        chunk = conn.recv(n - len(b))
+def _recv_frames(conn):
+    buf = bytearray()
+    while True:
+        pos = 0
+        while len(buf) - pos >= _HEADER.size:
+            kind, size = _HEADER.unpack_from(buf, pos)
+            start = pos + _HEADER.size
+            end = start + size
+            if end > len(buf):
+                break
+            yield kind, bytes(memoryview(buf)[start:end])
+            pos = end
+        if pos:
+            del buf[:pos]
+        try:
+            chunk = conn.recv(4096)
+        except socket.timeout:
+            continue
         if not chunk:
-            raise ConnectionError
-        b += chunk
-    return b
+            raise ConnectionError('输入连接已关闭')
+        buf.extend(chunk)
 
 
 def watch_parent(pid, conn):
@@ -139,9 +166,7 @@ def main():
     try:
         host = Host(conn); host.open()
         host.send(b'O', struct.pack('<I', host.dll.GetVIIPERASBPatchVersion()))
-        while True:
-            kind = recv_exact(conn, 1); n = struct.unpack('<H', recv_exact(conn, 2))[0]
-            payload = recv_exact(conn, n) if n else b''
+        for kind, payload in _recv_frames(conn):
             if kind == b'I':
                 host.set_input(payload)
     except ConnectionError:

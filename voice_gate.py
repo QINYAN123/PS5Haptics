@@ -141,59 +141,92 @@ class VoiceGate:
 
 
 class GameSoundGate:
-    """Pass short, broadband effects against the recent game mix (48 kHz, 10 ms hops)."""
+    """按操作和已学到的游戏背景，放行瞬态与持续的战斗音效。"""
 
     def __init__(self):
         self.window = np.hanning(480) / 240
         self.background = np.zeros(120)
         self.previous = np.zeros(120)
+        self._attack_floor = None
+        self._cold_floor = False
         self.age = 0
         self.hold = 0
         self.level = 0.0
 
     def gain(self, left, right, attack=False):
-        pk = max(float(np.max(np.abs(left))), float(np.max(np.abs(right)))) if len(left) else 0.0
+        if attack:
+            if self._attack_floor is None:
+                # 长按前的音乐包络作为判定下限，避免自然衰减后反把同一首音乐放行。
+                self._attack_floor = self.background.copy()
+                self._cold_floor = self.age < 6
+            base = self._attack_floor
+        else:
+            if self._attack_floor is not None:
+                # 冷启动的临时参照可能含战斗声，不能把它带回背景模型。
+                if not self._cold_floor:
+                    self.background = self._attack_floor
+                self._attack_floor = None
+            base = self.background
+
+        arr_l = np.asarray(left, np.float64)
+        arr_r = np.asarray(right, np.float64)
+        pk = max(float(np.max(np.abs(arr_l))), float(np.max(np.abs(arr_r)))) if len(arr_l) else 0.0
+        if not math.isfinite(pk):
+            arr_l = np.nan_to_num(arr_l, nan=0.0, posinf=0.0, neginf=0.0)
+            arr_r = np.nan_to_num(arr_r, nan=0.0, posinf=0.0, neginf=0.0)
+            pk = max(float(np.max(np.abs(arr_l))), float(np.max(np.abs(arr_r)))) if len(arr_l) else 0.0
         if pk < 1e-8:
-            # Below -160 dBFS, every FFT bin is far below 0.0008, so novel hits are guaranteed 0.
-            if not (attack and self.hold) and self.level > 0.0 or self.age < 6 or float(np.max(self.background)) >= 1e-7:
-                if not (attack and self.hold):
-                    self.background *= 0.996
-                self.previous.fill(0.0)
+            self.previous.fill(0.)
+            self.background *= .996
+            if self._attack_floor is not None:
+                self._attack_floor *= .996
+            if self.age % 64 == 0:
+                if self.background.max() < 1e-7:
+                    self.background.fill(0.)
+                if self._attack_floor is not None and self._attack_floor.max() < 1e-7:
+                    self._attack_floor.fill(0.)
+        else:
+            # 分别取左右声道，避免反相的技能音在混单声道时抵消。
+            spectrum = np.abs(np.fft.rfft(np.asarray((arr_l, arr_r)) * self.window, axis=1))
+            bins = spectrum[:, 1:121].max(axis=0)
+            if not np.isfinite(bins).all():
+                bins = np.nan_to_num(bins, nan=0.0, posinf=0.0, neginf=0.0)
+            if self.age < 6:
+                if attack:
+                    # 冷启动无按键前样本，仅在最初的 60 ms 标定一次比较下限。
+                    np.maximum(base, bins, out=base)
             else:
-                self.background.fill(0.0)
-                self.previous.fill(0.0)
-            self.age += 1
-            if self.hold:
-                self.hold -= 1
-                self.level = 1.0
-            else:
-                self.level *= 0.72
-                if self.level < 0.01:
-                    self.level = 0.0
-            return self.level
-        # Keep stereo energy: wide effects can cancel if mixed to mono first.
-        spectrum = np.abs(np.fft.rfft(np.asarray((left, right)) * self.window, axis=1))
-        bins = spectrum[:, 1:121].max(axis=0)
-        # A slow peak envelope remembers repeated percussion. A separate onset
-        # check prevents a sustained effect from repeatedly opening the gate.
-        reference = self.background * (1.35 if attack else 1.9)
-        novel = bins > np.maximum(np.maximum(reference, self.previous * 1.35), 0.0008)
-        hits = np.count_nonzero(novel)
-        if (self.age >= 6 and hits >= (9 if attack else 14)
-                and np.count_nonzero(novel[:22]) >= 2
-                and np.count_nonzero(novel[22:]) >= 4):
-            self.hold = 12
-        # Do not learn a button-correlated hit as music: an identical second
-        # cast should get through even if it follows the first one immediately.
-        if not (attack and self.hold):
-            self.background = np.maximum(self.background * 0.996, bins)
-        self.previous = bins
+                onset = bins > np.maximum(np.maximum(base * (1.35 if attack else 1.9), self.previous * 1.35), .0008)
+                opened = (np.count_nonzero(onset) >= (9 if attack else 14)
+                        and np.count_nonzero(onset[:22]) >= 2 and np.count_nonzero(onset[22:]) >= 4)
+                loud = (bins @ bins) > (base @ base) * (1.45 if attack else 1.65)
+                if loud and not opened:
+                    if attack:
+                        # 持续连击不要求每帧都比上一帧再强 35%；但要求明显高于音乐包络，避免轻度副歌渐强漏振。
+                        opened = np.count_nonzero(bins > np.maximum(base * 1.40, .0012)) >= 8
+                        impact_ref = base
+                    else:
+                        # 非操作时必须既超过音乐包络，又是新起音，周期性鼓点不续门。
+                        impact_ref = np.maximum(base, self.previous)
+                    if not opened:
+                        impact = bins > np.maximum(impact_ref * 2., .006)
+                        opened = bool(impact[:8].any() or impact[22:].any())
+                if opened:
+                    self.hold = 14
+            self.background *= .996
+            if not attack:
+                np.maximum(self.background, bins, out=self.background)
+            elif self._attack_floor is not None and self.age >= 6:
+                # 战斗帧绝不抬高参照下限；仅当切到明显更安静的环境/底噪场景时同步衰减，避免松手跳回旧高峰值。
+                if (bins @ bins) < (self._attack_floor @ self._attack_floor) * .15:
+                    np.maximum(self._attack_floor * .996, np.minimum(self._attack_floor, bins), out=self._attack_floor)
+            self.previous = bins
         self.age += 1
         if self.hold:
             self.hold -= 1
             self.level = 1.0
         else:
-            self.level *= 0.72
-            if self.level < 0.01:
+            self.level *= .65
+            if self.level < .01:
                 self.level = 0.0
         return self.level

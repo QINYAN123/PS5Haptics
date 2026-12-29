@@ -77,8 +77,24 @@ class CDReader:
 
     @staticmethod
     def white_mask(bgra, floor=200):
-        mn = np.minimum(np.minimum(bgra[..., 0], bgra[..., 1]), bgra[..., 2])                                  # white = all three channels high
-        top = np.percentile(mn, 99.7)
+        mn = np.minimum(np.minimum(bgra[..., 0], bgra[..., 1]), bgra[..., 2])
+        return CDReader._white_mask_from_min(mn, floor)
+
+    @staticmethod
+    def _white_mask_from_min(mn, floor=200):
+        if mn.dtype == np.uint8 and mn.size:
+            # 直方图还原 NumPy 默认线性分位数的两个秩，不舍弃小数边界。
+            cumulative = np.bincount(mn.ravel(), minlength=256).cumsum()
+            pos = (mn.size - 1) * (99.7 / 100)
+            rank = int(pos)
+            lo = int(cumulative.searchsorted(rank, side='right'))
+            top = float(lo)
+            if pos > rank and cumulative[lo] == rank + 1:
+                hi = int(cumulative.searchsorted(rank + 1, side='right'))
+                frac = pos - rank
+                top = lo + (hi - lo) * frac if frac < .5 else hi - (hi - lo) * (1 - frac)
+        else:
+            top = np.percentile(mn, 99.7)
         if 120 <= top < floor and top - float(mn.mean()) >= 45:
             # A dim HUD can put the entire countdown below the SDR white floor.
             return mn >= top - 8
@@ -124,11 +140,11 @@ class CDReader:
 
     def cooldown(self, bgra):
         """Seconds of cooldown shown on the icon, or None if there is no countdown."""
-        white = self.white_mask(bgra)
+        minimum = np.minimum(np.minimum(bgra[..., 0], bgra[..., 1]), bgra[..., 2])
+        white = self._white_mask_from_min(minimum)
         number = _number(self.recognize(white))
         if number is not None:
             return number
-        minimum = np.minimum(np.minimum(bgra[..., 0], bgra[..., 1]), bgra[..., 2])
         lo, hi = int(minimum.min()), int(minimum.max())
         if hi - lo < 7:
             return None

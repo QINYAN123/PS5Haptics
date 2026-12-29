@@ -2192,7 +2192,7 @@ def test_v240_vision_contract():
     import selfcheck
     import ui_scifi as ui
 
-    assert about.VERSION == '2.7.1'
+    assert about.VERSION == '2.7.2'
     defaults = dict(ww_capture_backend='auto', ww_hdr_mode='auto', ww_hdr_ui_nits=0,
                     ww_window_guard=True, ww_menu_guard=True, ww_renodx_auto=True,
                     ww_hdr_drop_recovery=True, ww_concerto_fx=True, ww_boss_fx=True,

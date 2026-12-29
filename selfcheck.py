@@ -23,6 +23,7 @@ CFG_KEYS = ('scene', 'mode', 'fusion', 'trigger_mode', 'grip_profile', 'trigger_
             'speaker_suppress_music', 'input_edge_trace', 'ww_window_guard', 'ww_menu_guard', 'ww_renodx_auto', 'ww_hdr_drop_recovery',
             'ww_capture_backend', 'ww_hdr_mode', 'ww_hdr_ui_nits', 'ww_concerto_fx',
             'ww_combat_detection', 'ww_boss_fx', 'ww_freeze_compensation', 'ww_lightbar_hint',
+            'auto_unmute_pad', 'ww_combat_fx', 'ww_resonance_fx', 'ww_mech_fx',
             'speaker_mode', 'speaker_eq', 'speaker_volume', 'speaker_gain', 'speaker_output', 'capture', 'voice_gate', 'skip_center', 'ww_defaults_ver', 'ww_skill_icons', 'ww_click_gate', 'ww_enabled', 'ww_bike_swap', 'ww_bike_audio', 'ww_fx', 'ww_vision',
             'grip_left_gain', 'grip_right_gain', 'trigger_left_gain', 'trigger_right_gain', 'swap_grips', 'volume_comp', 'foreground_exe',
             'trig_preset_L', 'trig_start_L', 'trig_strength_L', 'trig_end_L', 'trig_freq_L',
@@ -119,6 +120,48 @@ def _audio(out, problems, pad_ok):
                         '接收器可能不支持握把触感，或者要在它的设置里切到 DualSense 模式。')
 
 
+def _pad_audio_health(out, problems, pad_ok):
+    from ds_endpoint_guard import inspect_dualsense_audio
+    data = inspect_dualsense_audio()
+    endpoints = data['endpoints']
+    mono = data['mono_audio']
+    mono_text = '未知' if '读取 Windows 单声道设置：' in data['error'] else ('开' if mono else '关')
+    out.append('Windows 单声道音频：' + mono_text + '（只读检查）')
+    if data['error']:
+        out.append('  检查未完整：' + data['error'])
+    if mono and pad_ok and any(ep.get('sony_usb') and ep.get('is_virtual') is False for ep in endpoints):
+        problems.append('Windows 单声道音频已开启，可能影响握把声道；请在辅助功能中关闭。')
+
+    def pct(value):
+        return '—' if value is None else f'{value:.0%}'
+
+    def channels(values):
+        return '/'.join(pct(v) for v in values) or '—'
+
+    for ep in endpoints:
+        role = {True: '虚拟', False: '物理', None: '未确认'}.get(ep.get('is_virtual'), '未确认')
+        ep_name = (ep.get('name') or '').strip() if isinstance(ep.get('name'), str) else ''
+        label = f'{ep_name}（{role}）' if ep_name else f'未命名手柄音频端点（{role}）'
+        muted, volume, levels = ep['muted'], ep['master_volume'], ep['channel_volumes']
+        sm, sv, sc = ep['session_muted'], ep['session_volume'], ep['session_channels']
+        mix, rate = ep['mix_channels'], ep['mix_rate']
+        out.append(f"  {label}：静音={muted} 主音量={pct(volume)} 声道={channels(levels)} "
+                   f"共享格式={mix or '—'} 声道/{rate or '—'} Hz；本进程静音={sm} 音量={pct(sv)} 声道={channels(sc)}")
+        if ep.get('error'):
+            out.append('    读取不完整：' + ep['error'])
+        if not (pad_ok and ep.get('sony_usb')):
+            continue
+        flags = ['部分音频属性读取失败，见体检详情'] if ep.get('error') else []
+        if muted or sm:
+            flags.append('端点或本进程会话被静音')
+        if any(v is not None and v < 0.99 for v in (volume, sv, *levels, *sc)):
+            flags.append('端点或本进程音量/声道低于 99%')
+        if (mix is not None and mix != 4) or (rate is not None and rate != 48000):
+            flags.append('共享格式非 4 声道/48000 Hz')
+        if flags:
+            problems.append((ep_name or label) + '：' + '；'.join(flags))
+
+
 def _intel(out, problems):
     import sysfix
     devs = sysfix.intel_offload_devices()
@@ -194,6 +237,7 @@ def collect(cfg=None, stats=None, timeline=None, log_path=None, running=False):
     _try(lambda: _hidhide(out, problems, running), '', label='HidHide', skipped=skipped)
     pad_ok = _try(lambda: _pads(out, problems), False, label='手柄 HID', skipped=skipped)
     _try(lambda: _audio(out, problems, pad_ok), '', label='音频输出设备', skipped=skipped)
+    _try(lambda: _pad_audio_health(out, problems, pad_ok), '', label='手柄音频端点体检', skipped=skipped)
     _try(lambda: _intel(out, problems), '', label='英特尔 USB 音频', skipped=skipped)
     out.append('')
     out.append('设置：' + '，'.join(f'{k}={cfg[k]}' for k in CFG_KEYS if k in cfg))

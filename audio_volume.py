@@ -35,6 +35,8 @@ class IAudioEndpointVolume(IUnknown):
         COMMETHOD([], HRESULT, 'VolumeStepUp', (['in'], c_void_p)),
         COMMETHOD([], HRESULT, 'VolumeStepDown', (['in'], c_void_p)),
         COMMETHOD([], HRESULT, 'QueryHardwareSupport', (['out'], POINTER(W.DWORD))),      # used
+        COMMETHOD([], HRESULT, 'GetVolumeRange', (['out'], POINTER(c_float)),
+                  (['out'], POINTER(c_float)), (['out'], POINTER(c_float))),
     ]
 
 

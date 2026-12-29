@@ -105,10 +105,13 @@ def _dualsense_endpoint_flags():
 def _audio_parent_chain(dev):
     """读取该音频端点的 PnP 上级设备链；未完成枚举时不猜测设备身份。"""
     from ctypes import byref, create_unicode_buffer, c_uint32, c_wchar_p
+    from pad_speaker import device_id
     cfg = ctypes.windll.cfgmgr32
     try:
-        dev_id = dev.GetId()
+        dev_id = device_id(dev)
     except Exception:
+        return ()
+    if not dev_id:
         return ()
     inst_id = f'SWD\\MMDEVAPI\\{dev_id}'
     chain = [inst_id]
@@ -199,6 +202,10 @@ class HapticOut:
     TARGET_FRAMES = 960
     MAX_FRAMES = 6720
     FADE_FRAMES = 144
+    # 兼容旧式输出适配器；正常打开的流在初始化时使用各自的锁及计数器。
+    lock = threading.Lock()
+    grip_output_peak = last_grip_peak = 0.0
+    grip_invalid_samples = 0
 
     def __init__(self, p=None, name=None, edge=False, prefer_edge=None, auto_unmute=True, start_guard=True):
         # Own the PortAudio instance when none is passed, and always terminate it in close():
@@ -223,7 +230,8 @@ class HapticOut:
             self._last_grip = (0.0, 0.0)
             self._started_at = time.monotonic()
             self._last_cb = self._started_at
-            self.output_peak = 0.0
+            self.output_peak = self.grip_output_peak = self.last_grip_peak = 0.0
+            self.grip_invalid_samples = 0
             self.stream = pa_open(self.p, format=pa.paFloat32, channels=4, rate=RATE, output=True,
                                   output_device_index=self.dev['index'], frames_per_buffer=480,
                                   stream_callback=self._callback)
@@ -312,6 +320,13 @@ class HapticOut:
             self._last_spk = 0.0
             return out
 
+    def take_output_peaks(self):
+        """取走回调实际送出的本周期扬声器/握把峰值，不清零历史异常计数。"""
+        with self.lock:
+            peaks = self.output_peak, self.grip_output_peak
+            self.output_peak = self.grip_output_peak = 0.0
+            return peaks
+
     def _callback(self, in_data, frame_count, time_info, status):
         try:
             if status:
@@ -321,7 +336,12 @@ class HapticOut:
                 if status & getattr(pa, 'paOutputOverflow', 0x08):
                     self.pa_overflows = getattr(self, 'pa_overflows', 0) + 1
             out = self._pull_frames(frame_count)
-            self.output_peak = max(self.output_peak, float(np.max(np.abs(out[:, 0]), initial=0)))
+            spk = float(np.max(np.abs(out[:, 0]), initial=0))
+            grip = float(np.max(np.abs(out[:, 2:4]), initial=0))
+            with self.lock:
+                self.output_peak = max(self.output_peak, spk)
+                self.grip_output_peak = max(self.grip_output_peak, grip)
+                self.last_grip_peak = grip
             return (out.tobytes(), pa.paContinue)
         except Exception as exc:
             self.failure = exc
@@ -372,9 +392,14 @@ class HapticOut:
             now = time.monotonic()
             if now >= self._guard_poll_at:
                 self._guard_poll_at = now + 0.2
+                previous = getattr(guard, 'last_result', None)
                 fix = guard.poll(now, self.dev['name'])
                 if fix is not None:
                     self.endpoint_fix = fix
+                else:
+                    latest = getattr(guard, 'last_result', None)
+                    if latest is not None and latest is not previous:
+                        self.endpoint_fix = latest
         # PortAudio 仍可报告活动，但正常静音时回调也应持续推进。
         if self.stream is not None and self.failure is None and time.monotonic() - self._last_cb > 1.5:
             self.failure = OSError('手柄音频输出回调超时')
@@ -388,8 +413,17 @@ class HapticOut:
         # Feed zeros too, so filter/limiter tails drain when an event ends.
         clean = self.speaker_safety.process(np.zeros(n) if speaker is None else speaker, source=source)
         buf[:, 0] = clean; buf[:, 1] = clean
-        buf[:, 2] = np.clip(left, -1, 1)
-        buf[:, 3] = np.clip(right, -1, 1)
+        invalid = 0
+        for col, samples in ((2, left), (3, right)):
+            x = np.asarray(samples)
+            finite = np.isfinite(x)
+            if not finite.all():
+                invalid += finite.size - np.count_nonzero(finite)
+                x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+            np.clip(x, -1, 1, out=buf[:, col])
+        if invalid:
+            with self.lock:
+                self.grip_invalid_samples += invalid
         if not getattr(self, '_use_ring', False):
             try:
                 self.stream.write(buf.tobytes(), exception_on_underflow=True)

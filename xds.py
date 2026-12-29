@@ -204,6 +204,9 @@ class VirtualDualSense:
         self.ready = threading.Event(); self.error = None
         self._startup = threading.Event()
         self._closing = threading.Event()
+        self._recv_buf = bytearray()
+        self._recv_pos = 0
+        self._recv_first = True
 
     def _fail(self, message):
         with self.lock:
@@ -256,18 +259,31 @@ class VirtualDualSense:
             pass
 
     def _recv_exact(self, n):
-        b = b''
-        while len(b) < n:
-            if self._closing.is_set():
-                raise ConnectionError('连接已关闭')
-            try:
-                c = self.sock.recv(n - len(b))
-            except socket.timeout:
-                continue  # 空闲或半包，保留已读字节
-            if not c:
-                raise ConnectionError('VIIPERHost 已退出')
-            b += c
-        return b
+        if self._closing.is_set():
+            raise ConnectionError('连接已关闭')
+        buf, pos = self._recv_buf, self._recv_pos
+        if len(buf) - pos < n:
+            # 仅在需要读套接字时压实，粘包直接走游标，不逐帧搬移尾部。
+            if pos:
+                del buf[:pos]
+                self._recv_pos = pos = 0
+            while len(buf) < n:
+                if self._closing.is_set():
+                    raise ConnectionError('连接已关闭')
+                sock = self.sock
+                if sock is None:
+                    raise ConnectionError('连接已关闭')
+                try:
+                    # 保持握手首包只取三字节；运行期一次取走已到达的数据，不等凑满。
+                    chunk = sock.recv(3 if self._recv_first else 8192)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    raise ConnectionError('VIIPERHost 已退出')
+                self._recv_first = False
+                buf.extend(chunk)
+        end = self._recv_pos = pos + n
+        return bytes(memoryview(buf)[pos:end])
 
     def _read_loop(self):
         try:

@@ -17,7 +17,7 @@ import pathlib
 import threading
 import time
 import wave
-from ctypes import POINTER, Structure, byref, c_ushort, c_void_p, c_uint32, c_wchar_p
+from ctypes import POINTER, Structure, byref, c_ushort, c_void_p, c_uint32
 from ctypes import wintypes as W
 
 import numpy as np
@@ -56,7 +56,7 @@ class IMMDevice(IUnknown):
         COMMETHOD([], HRESULT, 'Activate', (['in'], POINTER(GUID)), (['in'], W.DWORD), (['in'], c_void_p),
                   (['out'], POINTER(POINTER(IUnknown)))),
         COMMETHOD([], HRESULT, 'OpenPropertyStore', (['in'], W.DWORD), (['out'], POINTER(POINTER(IPropertyStore)))),
-        COMMETHOD([], HRESULT, 'GetId', (['out'], POINTER(c_wchar_p))),
+        COMMETHOD([], HRESULT, 'GetId', (['out'], POINTER(c_void_p))),
         COMMETHOD([], HRESULT, 'GetState', (['out'], POINTER(W.DWORD))),
     ]
 
@@ -79,13 +79,28 @@ class IMMDeviceEnumerator(IUnknown):
     ]
 
 
+def device_id(dev):
+    """取出端点标识并归还 GetId 分配的 COM 内存。"""
+    raw = dev.GetId()
+    if isinstance(raw, str):
+        return raw
+    if not raw:
+        return ''
+    ptr = raw if isinstance(raw, c_void_p) else c_void_p(raw)
+    try:
+        return ctypes.wstring_at(ptr)
+    finally:
+        ctypes.windll.ole32.CoTaskMemFree(ptr)
+
+
 def _friendly(dev):
     ps = dev.OpenPropertyStore(0)
     key = PROPERTYKEY(*PKEY_FRIENDLY)
     pv = ps.GetValue(byref(key))
-    name = ctypes.wstring_at(pv.val) if pv.vt == 31 and pv.val else ''     # VT_LPWSTR
-    ctypes.windll.ole32.PropVariantClear(byref(pv))
-    return name
+    try:
+        return ctypes.wstring_at(pv.val) if pv.vt == 31 and pv.val else ''     # VT_LPWSTR
+    finally:
+        ctypes.windll.ole32.PropVariantClear(byref(pv))
 
 
 def render_endpoints(enumerator=None):
@@ -96,9 +111,10 @@ def render_endpoints(enumerator=None):
     for i in range(col.GetCount()):
         d = col.Item(i)
         try:
-            out.append((_friendly(d), d))
+            name = _friendly(d)
         except Exception:
-            pass
+            name = ''  # 保留设备占位，不能让缺失名称制造虚假的唯一匹配。
+        out.append((name, d))
     return out
 
 
@@ -249,7 +265,7 @@ def _default_render_info(enumerator):
         except Exception:
             continue
         try:
-            dev_id = dev.GetId()
+            dev_id = device_id(dev)
             if dev_id:
                 ids.add(dev_id)
         except Exception:
@@ -277,7 +293,7 @@ def _real_pad_playing(exe, real_name):
     dev = matches[0]
     if default_ids:
         try:
-            if dev.GetId() in default_ids:
+            if device_id(dev) in default_ids:
                 return False
         except Exception:
             pass

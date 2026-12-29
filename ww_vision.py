@@ -68,9 +68,12 @@ SWITCH_HATS = (0, 2, 6)        # DualSense hat values: up, right, left
 BURST_S = 1.5                  # fast scanning after a switch
 BURST_FPS = 30
 SETTLE_S = 0.12                # the skill icons swap with a short animation: read after it
+SWITCH_HOLD_MIN_S = 0.20       # 切人后短时淡入过渡内，无冷却数字时先维持待裁决，避免误关扳机
 # long presses (charged basic / heavy attack): some characters' ultimate is unlocked by such a move, not by
 # the energy ring, so the skill bar can change right then -> scan fast while held and right after release
 HOLD_S = 0.35
+BASIC_HOLD_S = 0.18
+VEHICLE_PROBE_S = 0.20
 TRIGGER_ATTACK_LEVEL = 128
 NORMAL_ATTACK = 0x01          # Square on the default DualSense layout
 RESONANCE_ATTACK = 0x08      # Triangle
@@ -428,6 +431,9 @@ class WWVision:
         self._ult_frozen = False
         self.frame = None
         self._frame_id = -1
+        self._hud_buf = None
+        self._next_vehicle_probe = -9.0
+        self._retry_badge_frame = None
         self._skill_frame_key = None
         self.menu_guard = menu_guard and self.cfg.get('ww_menu_guard', True)
         self.visual_menu = False
@@ -576,6 +582,9 @@ class WWVision:
                 wgc_hud['hud'] = hr
         if fb_rect.width > 0 and fb_rect.height > 0:
             wgc_hud['forte'] = fb_rect
+        if self._hud_buf is not None and wgc_hud != self.wgc_hud:
+            # 同尺寸重排也要清掉原拼接位置，但不重新分配缓冲。
+            self._hud_buf.fill(0)
         self.wgc_hud = wgc_hud
         self.boxes = {k: (rect.left - x0, rect.top - y0, rect.width, rect.height)
                       for k, rect in rects.items() if rect.width > 0 and rect.height > 0}
@@ -717,10 +726,17 @@ class WWVision:
                 self.ring_val[k] = ring_fill(frame, cx, cy, int(PAD_RING[0] * self.sx), int(PAD_RING[1] * self.sx), white_scale)
             in_cd = self.cd[k] is not None or (now - t_cd < keep and v_cd > 0.8)
             raw = not in_cd
+            switch_hold = (self._seen_pad and not in_cd and self.final[k].state is None
+                           and now < self.provisional_until)
             if k == 'liberation':
                 # A single missed badge scan must not drop a lit conditional R2 during
                 # the next two capture ticks. Recheck the actual glyph and cooldown:
                 # this carries an already-ready trigger, never arms a new one.
+                if (self._seen_pad and not confirmed and not in_cd and self.final[k].state is None
+                        and now < max(self.provisional_until, self.liberation_provisional_until)):
+                    # 切人遮住角标不能当成“未就绪”，待新角色的可见证据裁决。
+                    wants[k] = None
+                    continue
                 keep_lit = (self._badge_misses == 1 and self.final[k].state
                             and self.lit_on.get(k, False) and not self._menu_badge_suppressed
                             and 0 <= now - self.context_seen <= MENU_HUD_GRACE)
@@ -731,10 +747,19 @@ class WWVision:
                     score = gamepad_score(frame, cx, cy, round(96 * self.sx), k)
                     raw = score is not None and score >= (0.65 if self.ring_val[k] >= 0.93 else 0.80)
                 raw = bool(raw)  # NumPy glyph statistics may produce np.bool_ instead of bool.
+                if not raw and switch_hold and now < self.switch_time + SWITCH_HOLD_MIN_S:
+                    # 切人图标淡入短窗内无明确数字冷却时不提前判灭，等过渡帧走完再确认。
+                    wants[k] = None
+                    continue
                 self.lit_on[k] = raw
                 # Debounced already requires two frames. Keep one readiness debounce
                 # for R2 instead of stacking it after another 0.4 s hold.
                 wants[k] = raw
+                continue
+            if switch_hold and not confirmed:
+                # 切人遮住角标时声骸同样待裁决，不发假就绪也不误关扳机。
+                self.ready_since[k] = None
+                wants[k] = None
                 continue
             if raw and confirmed:
                 white, dark = disc_stats(frame, cx, cy, int(PAD_DISC * self.sx), white_scale)
@@ -742,6 +767,10 @@ class WWVision:
                     score = gamepad_score(frame, cx, cy, round(96 * self.sx), k)
                     if score is not None and score < 0.50:
                         raw = False
+            if not raw and switch_hold and now < self.switch_time + SWITCH_HOLD_MIN_S:
+                self.ready_since[k] = None
+                wants[k] = None
+                continue
             if raw:
                 self.ready_since[k] = self.ready_since.get(k) or now
                 held = now - self.ready_since[k] >= (0.05 if burst else 0.4)
@@ -867,9 +896,23 @@ class WWVision:
         next_scene = Scene.MENU_SUPPRESSED if (self.menu_guard and (menu or menu_suppressed)) else Scene.EXPLORE
         mech = getattr(self, 'mech', None)
         mech_mode = 'other'
+        raw_mech = getattr(mech, 'state', None)
+        candidate = isinstance(raw_mech, tuple) and raw_mech[0] != 'other' and now < raw_mech[1]
+        pad = getattr(self, 'pad', None)
+        stable_pad = (pad is not None and getattr(self, 'ocr', False) and getattr(self, '_seen_pad', False)
+                      and 0 <= now - getattr(self, 'pad_time', -9.0) < 2.0
+                      and 0 <= now - getattr(self, 'context_seen', -9.0) <= .5
+                      and not getattr(self, '_badge_misses', 0) and now < getattr(self, 'lib_badges_until', 0.0)
+                      and getattr(self, '_last_mech_mode', 'other') == getattr(self, '_last_bike_mode', 'other') == 'other'
+                      and not candidate and not self.after_bike and not hidden and not menu
+                      and not menu_suppressed and not self._burst_scan(now))
+        probe = not stable_pad or now >= getattr(self, '_next_vehicle_probe', 0.0)
+        if probe:
+            self._next_vehicle_probe = now + VEHICLE_PROBE_S
         if mech is not None and not (menu or menu_suppressed):
             try:
-                mech.update(frame, self._pad_xy, now, frame_id)
+                if probe:
+                    mech.update(frame, self._pad_xy, now, frame_id)
                 mech_mode, _ = mech.current(now)
                 for ev in mech.poll_events():
                     self._mech_events.append(ev)
@@ -909,6 +952,9 @@ class WWVision:
             self.events.clear()
             self.settle_presses.clear()
             self.after_bike = False
+            self.basic_hold_started = None
+            self.scanned_liberation = self.liberation_rescan
+            self.liberation_provisional_until = self.provisional_until = -9.
             self._ult_frozen = False
             self.scene = Scene.EXPLORE
             self.prev_in.update(L=l2, R=r2)
@@ -940,7 +986,8 @@ class WWVision:
                 mode = cur_mode if cur_mode not in ('other', 'unknown', MENU_SUPPRESSED) else 'other'
             else:
                 try:
-                    self.bike.update(frame, self._pad_xy, now, frame_id)
+                    if probe:
+                        self.bike.update(frame, self._pad_xy, now, frame_id)
                     mode, _ = self.bike.state
                 except Exception as exc:
                     self.degraded = 'bike ' + type(exc).__name__
@@ -1045,11 +1092,13 @@ class WWVision:
             self._on_switch(hat, now, now)
         rescan = self.liberation_rescan
         if rescan is not None and rescan is not self.scanned_liberation:
-            self._reset_skill('liberation')
-            self.pre_press.pop('liberation', None)
-            self.liberation_settle_until = rescan + SETTLE_S
-            self.liberation_provisional_until = rescan + BURST_S
-            self.burst_until = max(self.burst_until, now + BURST_S)
+            if not self._known_liberation_cd(now):
+                self._reset_skill('liberation', keep_cd=True)
+                self.pre_press.pop('liberation', None)
+                self.liberation_settle_until = rescan + SETTLE_S
+                self.refresh_badges_after = max(self.settle_until, self.liberation_settle_until)
+                self.liberation_provisional_until = rescan + BURST_S
+                self.burst_until = max(self.burst_until, now + BURST_S)
             self.scanned_liberation = rescan
         if self.trigger_presses is None:
             for side, value in (('L', l2), ('R', r2)):
@@ -1082,6 +1131,7 @@ class WWVision:
         self.settle_presses.clear()
         self.switches += 1
         self.burst_until = pressed_at + BURST_S; self.settle_until = now + SETTLE_S
+        self.provisional_until = pressed_at + BURST_S
         self.refresh_badges_after = self.settle_until
         self.slot = hat
         self.forte = ForteState()
@@ -1091,16 +1141,16 @@ class WWVision:
         self.last_press.update(L=-9.0, R=-9.0)
         self.pre_press.clear()
         self.pad_time = max(self.pad_time, now - 1.0)                # keep the known HUD layout during the burst
-        self.provisional_until = pressed_at + BURST_S
         if self.trace is not None:
             self.trace.write(f'{int(time.time() * 1000)}\tswitch\that={hat}\n')
 
-    def _reset_skill(self, skill):
+    def _reset_skill(self, skill, *, keep_cd=False):
         self.final[skill] = Debounced(2)
         self.icons[skill].ready = None
         self.icons[skill].pending = 0
-        self.cd[skill] = None
-        self.cd_last.pop(skill, None)
+        if not keep_cd:
+            self.cd[skill] = None
+            self.cd_last.pop(skill, None)
         self.ready_since.pop(skill, None)
         self.lit_on.pop(skill, None)
 
@@ -1118,11 +1168,17 @@ class WWVision:
         # 物理 E 按下后，不能用菜单切入前的角标确认图标消失。
         e_press = self.last_press.get('E', -99.)
         verify_e = self.extra_skills.ready and self.context_scan < e_press <= now
-        badge_due = (refresh or verify_e or self._menu_badge_suppressed
-                     or now - self.context_scan >= BADGE_SCAN_INTERVAL or self.frames % 5 == 0)
+        if now >= self.burst_until:
+            self._retry_badge_frame = None
+        retry = self._retry_badge_frame
+        cadence = (self.frames >= retry if retry is not None else
+                   (now - self.context_scan >= BADGE_SCAN_INTERVAL or self.frames % 5 == 0))
+        badge_due = refresh or verify_e or self._menu_badge_suppressed or cadence
         if self.ocr and self.skill_icons and badge_due:
             self._pad_update(frame, now)
-            if refresh:
+            if refresh or retry is not None:
+                self._retry_badge_frame = (self.frames + 2 if now >= self.lib_badges_until
+                                           and now < self.burst_until else None)
                 self.refresh_badges_after = None
         pad_on = bool(self.ocr) and self.pad is not None and now - self.pad_time < 2.0
         pad_wants = self._pad_wants(frame, now) if pad_on else None
@@ -1148,7 +1204,9 @@ class WWVision:
             self.icons[k].update(bright[k])
             if self.ocr and self.frames % 1 == 0 and not pad_on:   # keyboard HUD: OCR at 10 Hz
                 self.cd[k] = self._cooldown(k, crop)
-                if self.cd[k] is not None: self.cd_seen[k] = True
+                if self.cd[k] is not None:
+                    self.cd_seen[k] = True
+                    self.cd_last[k] = (now, self.cd[k])
         hud_hidden = max(bright.values()) < 15                 # menus / cutscenes: skill bar not drawn
         if hud_hidden and not pad_on:
             # A disappearing skill bar darkens every icon, even during a real press.
@@ -1181,7 +1239,11 @@ class WWVision:
                 self.shadow.sample(frame, cx, cy, int(round(96 * self.sx)), skill,
                                    self.final[skill].state, self.cd[skill] is not None, layout='gamepad')
 
-        if self.forte_box is not None:
+        # 缺失的分块表示“未知”，不能把拼接缓冲的零值当作能量释放。
+        missing_forte = (self.frame is not None and self.frame.backend == 'wgc'
+                         and 'forte' not in self.frame.regions and 'hud' in self.frame.regions
+                         and self.frame.regions['hud'].shape[:2] != (self.region.height, self.region.width))
+        if self.forte_box is not None and not missing_forte:
             x, y, w, h = self.forte_box
             fy = luminance(frame[y:y + h, x:x + w])
             forte_ev = self.forte.update(float((fy > 225).mean()), now)
@@ -1291,6 +1353,8 @@ class WWVision:
         self.scene = Scene.INACTIVE
         self.visual_menu = self.after_bike = False
         self.blank_frame = True
+        self._next_vehicle_probe = -9.
+        self._retry_badge_frame = None
         self._seen_pad = False
         self.context_seen = self.context_scan = self.pad_time = -9.
         self._badge_misses = 0
@@ -1437,9 +1501,10 @@ class WWVision:
             self._inactive()
             return
         boxes = {'hud': self.region}
+        burst = self._burst_scan(now)
         if self._menu_open(now):
             self._liberation_cinematic_until = -9.0
-        else:
+        elif not burst:
             boxes.update(detector_boxes(self.width, self.height, self.cfg.get('ww_concerto_fx'),
                                         self.cfg.get('ww_combat_detection'), now >= self.next_enemy))
         ctx = self.capture.grab(w, boxes, now, wgc_hud=self.wgc_hud)
@@ -1463,15 +1528,22 @@ class WWVision:
         self.frame = ctx
         try:
             hud = ctx.regions['hud']
-            if 'forte' in ctx.regions and self.forte_box is not None:
-                # Preserve existing client coordinates without reading the gap from the GPU.
-                image = np.zeros((self.region.height, self.region.width, hud.shape[2]), np.uint8)
+            shape = (self.region.height, self.region.width, hud.shape[2])
+            if self.forte_box is not None and ('forte' in ctx.regions
+                    or (ctx.backend == 'wgc' and hud.shape[:2] != shape[:2])):
+                # 拼接缓冲只供当前视觉线程使用；快照和采样记录各自持有副本。
+                if self._hud_buf is None or self._hud_buf.shape != shape:
+                    self._hud_buf = np.zeros(shape, np.uint8)
+                image = self._hud_buf
+                x, y, fw, fh = self.forte_box
+                if 'forte' not in ctx.regions:
+                    image[y:y+fh, x:x+fw] = 0
                 hud_rect = self.wgc_hud.get('hud', self.region)
                 hx = max(0, hud_rect.left - self.region.left)
                 hy = max(0, hud_rect.top - self.region.top)
                 image[hy:hy+hud.shape[0], hx:hx+hud.shape[1]] = hud
-                x, y, fw, fh = self.forte_box
-                image[y:y+fh, x:x+fw] = ctx.regions['forte']
+                if 'forte' in ctx.regions:
+                    image[y:y+fh, x:x+fw] = ctx.regions['forte']
                 hud = image
             self.step(hud, now, ctx.frame_id)
             grace = MENU_HUD_GRACE if self.skill_icons else CONTROL_HUD_GRACE
@@ -1500,7 +1572,10 @@ class WWVision:
                     self.bike.reset()
                 if self.mech is not None:
                     self.mech.reset()
-            self._detect(ctx)
+            if not burst or self.scene != Scene.EXPLORE:
+                self._detect(ctx)
+            elif self.cfg.get('ww_combat_detection') and (self.boss.active or self.enemy.active):
+                self.scene = Scene.COMBAT
         finally:
             self.frame = None
 
@@ -1595,7 +1670,7 @@ class WWVision:
         return self.menu_guard and (self.visual_menu or (since is not None and now - since >= HOLD_S))
 
     def reset_input_state(self):
-        """手柄断连/重连/重置时清空挂起的十字键与隧铠状态，避免长按静音锁死。"""
+        """手柄断连/重连/重置时清空挂起的十字键、长按预备与隧铠状态，避免误触发或锁死。"""
         with self._input_lock:
             self._liberation_cinematic_until = -9.0
             self._armed_lib_press = -99.
@@ -1605,6 +1680,16 @@ class WWVision:
                 self.last_press.pop(key, None)
             self.input_hat = 8
             self.left_since = None
+        self.attack_buttons = 0
+        self.basic_hold_started = None
+        self.liberation_rescan = None
+        self.scanned_liberation = None
+        self.liberation_settle_until = -9.0
+        self.liberation_provisional_until = -9.0
+        self.settle_until = -9.0
+        self.provisional_until = -9.0
+        self.scanned_switch = self.switch_request
+        self.last_attack_input = -9.0
         self._last_mech_mode = 'other'
         self._mech_events.clear()
         if self.mech is not None:
@@ -1666,21 +1751,33 @@ class WWVision:
                     self.notify_trigger(side, stamp)
         normal_released = self.attack_buttons & NORMAL_ATTACK and not buttons & NORMAL_ATTACK
         self.attack_buttons = buttons
-        if self.after_bike or self.switch_request is not previous_switch:
+        now_in = time.monotonic()
+        if (self.after_bike or self._last_bike_mode in ('bike', 'air', 'boost')
+                or self._last_mech_mode != 'other' or self._menu_badge_suppressed
+                or self.visual_menu or self.blank_frame or self._ult_frozen
+                or self.left_since is not None or self._menu_open(now_in)
+                or self.switch_request is not previous_switch):
             self.basic_hold_started = None
             self.last_attack_input = -9.0
             return
         if pressed or normal_released:
-            self.last_attack_input = time.monotonic()
-        if self.basic_hold_started is not None and (
+            self.last_attack_input = now_in
+        hold_started = self.basic_hold_started
+        if hold_started is not None and (
                 not buttons & NORMAL_ATTACK or pressed & OTHER_ATTACKS):
             now = self.last_attack_input
-            if now - self.basic_hold_started >= HOLD_S:
+            if now - hold_started >= BASIC_HOLD_S:
                 self.liberation_rescan = now
                 self.scan_wake.set()
             self.basic_hold_started = None
-        elif pressed & NORMAL_ATTACK and not buttons & OTHER_ATTACKS:
+        elif pressed & NORMAL_ATTACK and not buttons & (ECHO_ATTACK | LIBERATION_ATTACK):
             self.basic_hold_started = self.last_attack_input
+
+    def _burst_scan(self, now):
+        rescan = self.liberation_rescan
+        return (now < self.burst_until or self._switch_pending(now)
+                or (rescan is not None and rescan is not self.scanned_liberation
+                    and 0 <= now - rescan < BURST_S))
 
     def _switch_pending(self, now=None):
         if not self.skills:
@@ -1756,10 +1853,22 @@ class WWVision:
             return 'other', 0.0
         return cur
 
+    def _known_liberation_cd(self, now):
+        """已知大招处于数字冷却期内（切人会清空 cd / cd_last，不沿用旧角色 CD）。"""
+        stamp, val = self.cd_last.get('liberation', (-9.0, 0.0))
+        cur = self.cd.get('liberation')
+        if cur is not None:
+            return 0.0 <= now - stamp <= max(0.5, min(float(cur), 2.5))
+        if val is None or val <= 0.35:
+            return False
+        return 0.0 <= now - stamp < min(float(val) - 0.35, 2.5)
+
     def states(self, now=None):
         """Trigger output. A provisional switch never changes the vision events."""
         now = time.monotonic() if now is None else now
-        if (self.scene == Scene.ULT_FREEZE or self._ult_frozen or self.blank_frame or self.after_bike
+        if (self.scene in (Scene.ULT_FREEZE, Scene.BIKE, Scene.MENU_SUPPRESSED)
+                or self._ult_frozen or self.blank_frame or self.after_bike
+                or self._last_bike_mode in ('bike', 'air', 'boost')
                 or self.stop_ev.is_set() or self._menu_open(now) or self._menu_badge_suppressed
                 or self._last_mech_mode != 'other'
                 or (self.thread is not None and not self.thread.is_alive())
@@ -1777,17 +1886,29 @@ class WWVision:
         scanned_liberation = self.scanned_liberation
         states = {k: d.state for k, d in self.final.items()}
         request = self.switch_request
-        pending = request is not None and request is not scanned
-        deadline = request[1] + BURST_S if pending else self.provisional_until
+        switch_pending = request is not None and request is not scanned and now < request[1] + BURST_S
+        deadline = request[1] + BURST_S if switch_pending else self.provisional_until
         if now < deadline:
+            settling = now < self.settle_until
             for skill in SWITCH_SKILLS:
-                if pending or states[skill] is None:
+                if switch_pending or settling or states[skill] is None:
                     states[skill] = True
         start = self.basic_hold_started
         rescan = self.liberation_rescan
         pending = rescan is not None and rescan is not scanned_liberation
         deadline = rescan + BURST_S if pending else self.liberation_provisional_until
-        if ((start is not None and now - start >= HOLD_S)
-                or (now < deadline and (pending or states['liberation'] is None))):
+        left = self.left_since
+        short_left = (left is not None and 0 <= now - left < HOLD_S and self._seen_pad
+                      and 0 <= now - self.context_seen <= MENU_HUD_GRACE)
+        hold_arm = ((start is not None and now - start >= BASIC_HOLD_S)
+                    or (now < deadline and (pending or states['liberation'] is None
+                                            or now < self.liberation_settle_until)))
+        if short_left:
+            # 短按左键即将切入新角色，不沿用旧角色冷却，声骸与大招双侧预挂；超时进轮盘会在顶部早退清零。
+            for skill in SWITCH_SKILLS:
+                states[skill] = True
+        elif hold_arm and (switch_pending or (states['liberation'] is not True
+                                              and not self._known_liberation_cd(now))):
+            # 仅做预备抬起，绝不用陈旧 cd_last 把已视觉确认的 True 反向压成 False。
             states['liberation'] = True
         return states

@@ -1,10 +1,11 @@
 """Version, author and project links (sidebar, update check, docs, release packaging)."""
-VERSION = '2.7.1'
-RELEASE_TITLE = '扬声器精简与扳机保活热修'
+VERSION = '2.7.2'
+RELEASE_TITLE = '战斗音圈恢复 · 切人/长按扳机预挂与性能优化'
 RELEASE_HIGHLIGHTS = [
-    '特殊事件优先播放原生手柄声音；未放自定义 WAV 时保持静音',
-    '自定义 WAV 只受扬声器音量控制，不叠加游戏声音增益',
-    '游戏直连真手柄时提示重启，并定期补发有效扳机效果',
+    '修复战斗中声音门限把软件音圈震动锁死的问题，与游戏原生震动完整叠加共存',
+    '新增手柄音频端点每声道自动修复与单声道告警，避免握把音圈声道静默丢失',
+    '切人瞬间双侧预挂声骸/大招自适应扳机，长按蓄力同步预判条件大招并防误触',
+    '重构 HUD 视觉、隧铠/OCR 热点与虚拟手柄缓冲通信，显著降低帧耗时与系统调用',
 ]
 AUTHOR = '轻言black'
 GITHUB_USER = 'QINYAN123'

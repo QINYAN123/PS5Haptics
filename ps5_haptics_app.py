@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 # numpy's OpenBLAS reserved ~1.7 GB (a buffer per CPU thread) that slowly became resident;
 # our maths is tiny, one thread is plenty. Must be set before numpy is imported.
-for _v in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+for _v in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS', 'NUMEXPR_NUM_THREADS'):
     os.environ.setdefault(_v, '1')
 import collections, ctypes as C, json, math, pathlib, queue, shutil, sys, threading, time, traceback
 from ctypes import wintypes as W
@@ -722,6 +722,12 @@ def duck_ww_audio(left, right, gain, direct, fusion):
     return left * gain, right * gain, gain
 
 
+def _normal_mode_haptics(wl, wr, fusion):
+    if fusion == '关闭':
+        return np.zeros_like(wl, dtype=np.float32), np.zeros_like(wr, dtype=np.float32)
+    return wl, wr
+
+
 def mix_event(left, right, rendered, fusion):
     """在声音层避让和原生波形融合之后，以原始振幅叠加事件。"""
     if FUSION_ALIAS.get(fusion, fusion) == '纯用游戏':
@@ -830,16 +836,34 @@ _SKILL_CUES = {
     ('resonance', 'enhanced_cast'): 'resonance_enhanced_cast', ('resonance', 'cast'): 'resonance_cast',
     ('special_skill', 'ready'): 'special_skill_ready', ('special_skill', 'cast'): 'special_skill_cast',
 }
-def _poll_endpoint(guard, now, real_out, tap, enabled, stats, log, log_at):
-    # 置空同时撤销在途旧端点检查；启用时由守卫自己按 3 秒节流。
+def _guard_text(obj, key):
+    value = getattr(obj, key, '')
+    return value if isinstance(value, str) else ''
+
+
+def _poll_endpoint(guard, now, real_out, tap, enabled, stats, log, log_at, native=False):
     name = real_out if enabled and isinstance(real_out, str) and 'dualsense' in real_out.casefold() else None
-    virtual = getattr(tap, 'source', None) if name else None
-    result = guard.poll(now, name, virtual_name=virtual or None, interval=3.0)
-    if result is not None and result.fixed:
+    virtual = getattr(tap, 'source', None) if name and native else None
+    previous = getattr(guard, 'last_result', None)
+    result = guard.poll(now, name, virtual_name=virtual or None, interval=3.0,
+                        auto_virtual=bool(name and native and tap is None))
+    if not name:
+        stats['pad_audio_warning'] = stats['pad_audio_error'] = ''
+        return log_at
+    if result is None:
+        # 未到期/检查在途不是“恢复正常”；只有本轮确有新回执才能清掉旧告警。
+        result = getattr(guard, 'last_result', None)
+        if result is None or result is previous:
+            return log_at
+    old = stats.get('pad_audio_warning', ''), stats.get('pad_audio_error', '')
+    warn, err = _guard_text(result, 'channel_warning'), _guard_text(result, 'error')
+    stats['pad_audio_warning'], stats['pad_audio_error'] = warn, err
+    fixed = result.fixed is True
+    if fixed:
         stats['pad_audio_fixed'] = stats.get('pad_audio_fixed', 0) + 1
-        if now - log_at >= 10.0:
-            log('已恢复手柄音频：' + result.summary_zh())
-            return now
+    if (warn, err) != old or (fixed and now - log_at >= 10.0):
+        log(('手柄音频端点：' if warn or err else '已恢复手柄音频：') + result.summary_zh())
+        return now
     return log_at
 
 
@@ -1172,6 +1196,7 @@ class Runner:
             raise
 
     def _open_audio(self, hint_override=None, output_name=None, prefer_edge=None):
+        self.stats['pad_audio_warning'] = self.stats['pad_audio_error'] = ''
         retries = int(RECONNECT_SECONDS / 0.75)
         deadline = time.monotonic() + RECONNECT_SECONDS
         for attempt in range(retries + 1):
@@ -1193,9 +1218,17 @@ class Runner:
                 out = HapticOut(p, output_name, edge=bool(prefer_edge), prefer_edge=prefer_edge,
                                 auto_unmute=bool(self.cfg.get('auto_unmute_pad', True)), start_guard=False)
                 fix = getattr(out, 'endpoint_fix', None)
-                if fix is not None and (fix.fixed is True or isinstance(fix.channel_warning, str) and fix.channel_warning):
-                    self.log('手柄音频端点：' + fix.summary_zh())
-                    if fix.fixed is True:
+                warn, fix_err = _guard_text(fix, 'channel_warning'), _guard_text(fix, 'error')
+                guard_err = _guard_text(out, 'endpoint_guard_error')
+                err = '；'.join(dict.fromkeys(x for x in (fix_err, guard_err) if x))
+                self.stats['pad_audio_warning'], self.stats['pad_audio_error'] = warn, err
+                fixed = getattr(fix, 'fixed', False) is True
+                if fixed or warn or err:
+                    detail = fix.summary_zh() if fix is not None else ''
+                    if guard_err and guard_err != fix_err:
+                        detail = '；'.join(filter(None, (detail, guard_err)))
+                    self.log('手柄音频端点：' + detail)
+                    if fixed:
                         self.stats['pad_audio_fixed'] = self.stats.get('pad_audio_fixed', 0) + 1
                 handed_off = True
                 return p, src, stream, out
@@ -1582,16 +1615,21 @@ class Runner:
                     safety_summary = safety.stats_summary() if (safety is not None and hasattr(safety, 'stats_summary')) else ''
                     if safety is not None and hasattr(safety, 'reset_period_stats'):
                         safety.reset_period_stats()
+                    if callable(getattr(type(out), 'take_output_peaks', None)):
+                        spk_pk, grip_pk = out.take_output_peaks()
+                    else:  # 兼容只上报扬声器峰值的旧输出后端。
+                        spk_pk, grip_pk = out.output_peak, 0.0
+                        out.output_peak = 0.0
                     self.log(f'音频诊断：主循环最长处理时间 {diag_loop * 1000:.0f} ms，游戏声音包最长到达间隔 '
                              f'{(pr.max_gap * 1000 if pr else 0):.0f} ms，重连 {pr.reattach if pr else 0} 次，'
                              f'积压清空 {self.stats.get("resync", 0)} 次，系统丢块 {self.stats["late"]}，进程丢块 {pr.dropped if pr else 0}'
                              + (f'，游戏原生扬声器峰值 {self.stats.get("game_spk", 0)}（断续 {pad_tap.underruns if pad_tap else 0} 次，丢块 {getattr(pad_tap, "dropped_blocks", 0) if pad_tap else 0}）（{vpad.spk_frames} 帧有声）' if native else '')
-                             + f'，转到真手柄峰值 {out.output_peak:.2f}（手动增益 {spk_gain:.1f}x）'
+                             + f'，转到真手柄峰值 {spk_pk:.2f}（手动增益 {spk_gain:.1f}x），握把输出峰值 {grip_pk:.2f}'
+                             + f'，握把异常采样 {getattr(out, "grip_invalid_samples", 0)}'
                              + (f'，缓冲 {out.buffered_s() * 1000:.0f} ms，输出溢出 {out.overruns} 次' if use_ring else '')
                              + f'，输出欠载 {out.xruns} 次（PA欠载 {getattr(out, "pa_underflows", 0)}，PA溢出 {getattr(out, "pa_overflows", 0)}），'
                              + f'扬声器限幅衰减采样 {safety.limited_samples if safety else 0}，异常采样 {safety.invalid_samples if safety else 0}'
                              + (f'，分路统计[{safety_summary}]' if safety_summary else ''))
-                    out.output_peak = 0.0
                     self.stats['game_spk'] = 0
                     diag_t = diag_prev; diag_loop = 0.0
                     if pr: pr.max_gap = 0.0
@@ -2007,7 +2045,8 @@ class Runner:
                 pure = FUSION_ALIAS.get(fusion, fusion) == '纯用游戏' and spk_mode == '特殊事件'
                 pad_tap = self.pad_tap
                 fix_log_at = _poll_endpoint(endpoint_guard, now, real_out, pad_tap,
-                                            self.cfg.get('auto_unmute_pad', True), self.stats, self.log, fix_log_at)
+                                            self.cfg.get('auto_unmute_pad', True), self.stats, self.log, fix_log_at,
+                                            native=native)
                 spk_eff = _effective_speaker(spk_mode, pure, pad_tap, verified_ww, takeover, fg, game_speaker_active)
                 if spk_eff != last_spk_eff:
                     last_spk_eff = spk_eff
@@ -2085,7 +2124,7 @@ class Runner:
                         if music_gate is None:
                             from voice_gate import GameSoundGate
                             music_gate = GameSoundGate()
-                        recent_action = 0 <= now - hid.buttons.last_action < 0.45
+                        recent_action = getattr(hid.buttons, 'combat_held', False) is True or (0 <= now - hid.buttons.last_action < 1.0)
                         music_level = music_gate.gain(bl, br, recent_action)
                         if suppress_background:
                             vg = min(vg, music_level)
@@ -2209,6 +2248,8 @@ class Runner:
                                 sp[:k_fade] *= np.linspace(0.0, 1.0, k_fade, dtype=np.float32)
                             spk_fade_in = False
                         spk_peak = max(spk_peak, float(np.max(np.abs(sp))))
+                    # 最终握把总开关位于全部事件/点击混入后，不影响扬声器与扳机。
+                    wl, wr = _normal_mode_haptics(wl, wr, fusion)
                     if self.cfg.get('swap_grips'):
                         wl, wr = wr, wl
                     gl_gain, gr_gain = self.cfg.get('grip_left_gain', 1.0), self.cfg.get('grip_right_gain', 1.0)

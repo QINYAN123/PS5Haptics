@@ -76,27 +76,33 @@ def r2_burst_ratio(bgr_crop):
     crop = np.asarray(bgr_crop)
     if crop.ndim != 3 or crop.shape[0] == 0 or crop.shape[1] == 0 or crop.shape[2] < 3:
         return 0.0
-    # 严格按 BGR（或 BGRA）通道顺序解析，避免 RGB/BGR 混淆。
-    b = crop[..., 0].astype(np.float32)
-    g = crop[..., 1].astype(np.float32)
-    r = crop[..., 2].astype(np.float32)
-    mx = np.maximum(np.maximum(r, g), b)
-    mn = np.minimum(np.minimum(r, g), b)
-    diff = mx - mn
-    sat = np.where(mx > 0.0, diff / np.maximum(mx, 1e-6), 0.0)
+    mask = _r2_burst_mask(crop)
+    return float(np.count_nonzero(mask) / mask.size)
 
-    hue = np.zeros_like(mx)
-    nz = diff > 0.0
-    mr = nz & (mx == r)
-    mg = nz & (mx == g)
-    mb = nz & (mx == b)
-    hue[mr] = (60.0 * ((g[mr] - b[mr]) / diff[mr]) + 360.0) % 360.0
-    hue[mg] = (60.0 * ((b[mg] - r[mg]) / diff[mg]) + 120.0) % 360.0
-    hue[mb] = (60.0 * ((r[mb] - g[mb]) / diff[mb]) + 240.0) % 360.0
 
-    # V >= 128/255, S >= 0.40, H 覆盖紫/品红/绯红环（[260, 360] ∪ [0, 15]）。
-    mask = (mx >= 128.0) & (sat >= 0.40) & ((hue >= 260.0) | (hue <= 15.0))
-    return float(np.mean(mask))
+def _r2_burst_mask(crop):
+    # 以 BGR 读入独立连续平面。字节提升为 int16，通道差和最大 5 倍的乘积不会溢出。
+    dtype = np.int16 if crop.dtype == np.uint8 else np.float32
+    b, g, r = np.ascontiguousarray(crop[..., :3].transpose(2, 0, 1), dtype=dtype)
+    # 绿色最大时在目标色相区间外；下方色相不等式也自然排除该情况。
+    mx = np.maximum(r, b)
+    diff = mx - np.minimum(np.minimum(r, b), g)
+    mask = ((mx >= 128) & (5 * diff >= 2 * mx) &
+            (((r == mx) & (4 * (g - b) <= diff)) | ((b == mx) & (3 * (r - g) >= diff))))
+    return mask
+
+
+def _extract_feature(crop):
+    if crop.ndim != 3 or not crop.size or crop.shape[2] < 3:
+        return None
+    if crop.dtype == np.uint8 and crop.shape[2] in (3, 4):
+        # 让 Pillow 直接解码 BGR/BGRX，保持与旧版相同的灰度系数和舍入。
+        image = Image.frombytes('RGB', (crop.shape[1], crop.shape[0]), np.ascontiguousarray(crop),
+                                'raw', 'BGRX' if crop.shape[2] == 4 else 'BGR').convert('L')
+    else:
+        image = Image.fromarray(crop[..., :3][..., ::-1]).convert('L')
+    lo, hi = image.getextrema()
+    return hud_feature(image) if hi - lo >= 24 else None
 
 
 class MechHud:
@@ -136,14 +142,14 @@ class MechHud:
             self._events.append(('ww', 'mech_exit', 'off'))
         self._finish_locked()
 
-    def _score_crop(self, crop, key):
-        if crop.ndim != 3 or crop.size == 0 or crop.shape[2] < 3:
-            return 0.0
-        image = Image.fromarray(crop[..., :3][..., ::-1]).convert('L')
-        lo, hi = image.getextrema()
-        if hi - lo < 24:
-            return 0.0
-        return float(np.max(self.templates[key] @ hud_feature(image)))
+    def _score_crop(self, crop, key, feature=...):
+        if feature is ...:
+            feature = _extract_feature(crop)
+        return float(np.max(self.templates[key] @ feature)) if feature is not None else 0.0
+
+    def _score_pair(self, crop, key1, key2):
+        feature = _extract_feature(crop)
+        return self._score_crop(crop, key1, feature), self._score_crop(crop, key2, feature)
 
     def update(self, frame, pixel, now, frame_id=None):
         """喂入一帧 BGR/BGRA 截图与坐标映射函数 `pixel(x, y)`，更新隧铠模态。"""
@@ -173,12 +179,9 @@ class MechHud:
         r1_crop = crop_box('r1')
         r2_crop = crop_box('r2')
 
-        top_mech = self._score_crop(top_crop, 'top_mech')
-        top_norm = self._score_crop(top_crop, 'top_norm')
-        l2_ground = self._score_crop(l2_crop, 'l2_ground')
-        l2_flight = self._score_crop(l2_crop, 'l2_flight')
-        r1_ground = self._score_crop(r1_crop, 'r1_ground')
-        r1_flight = self._score_crop(r1_crop, 'r1_flight')
+        top_mech, top_norm = self._score_pair(top_crop, 'top_mech', 'top_norm')
+        l2_ground, l2_flight = self._score_pair(l2_crop, 'l2_ground', 'l2_flight')
+        r1_ground, r1_flight = self._score_pair(r1_crop, 'r1_ground', 'r1_flight')
 
         # 战斗特效会改变顶部图标；普通角色特征低时，独立的侧槽可作正证据。
         not_norm = top_norm < 0.40
